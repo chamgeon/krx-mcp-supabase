@@ -35,8 +35,7 @@ import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import {
   backfillChannel, type BackfillResult, BACKFILL_STALE_MS, channelName, directPage, syncChannel,
 } from '../_shared/telegram.ts'
-import { monitored, refuse, sendTelegram } from '../_shared/ops.ts'
-import { isDue } from '../_shared/sources.ts'
+import { isDue, monitored, refuse, sendTelegram } from '../_shared/ops.ts'
 import Anthropic from 'npm:@anthropic-ai/sdk@1.5.0'
 import { channelAlerts } from './alerts.ts'
 import { GATE_MAX, gateBatch, type GateSummary, refreshUsSymbols } from './gating.ts'
@@ -84,7 +83,7 @@ const ingest = monitored('telegram-ingest', supabase, async (req) => {
   if (error) return Response.json({ error: error.message }, { status: 500 })
 
   const now = Date.now()
-  const due = (channels ?? []).filter((c) => only || isDue(c, now)) // a failing channel: hourly (_shared/sources.ts)
+  const due = (channels ?? []).filter((c) => only || isDue(c, now)) // a failing channel: hourly (_shared/ops.ts)
 
   const { results, not_polled, stopped } = await pollChannels(
     due.map((c) => c.username),

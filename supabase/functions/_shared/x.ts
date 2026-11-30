@@ -9,9 +9,8 @@
 // Used by x-ingest (scheduled polling) and the MCP tools (add an account). Tables: migrations/20261120000002_x.sql.
 
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.119.0'
-import { runActor } from './apify.ts'
-import { deadline } from './deadline.ts'
-import { readableError } from './errors.ts'
+import { readableError, runActor } from './net.ts'
+import { deadline } from './ops.ts'
 
 export const X_ACTOR = 'xquik~x-tweet-scraper'
 export const BACKFILL_POSTS = 20

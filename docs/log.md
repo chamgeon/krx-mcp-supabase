@@ -215,6 +215,8 @@ What was done and why. Oldest first; new entries go at the bottom.
   (`pipeline-report`, ok = sent), and its cleanups run first. Its first run shows "pipeline-report 0 of 1" once.
 - `market-ingest`'s mentioned-ticker paging orders by a unique key (`ts` had ties across the 1,000-row page).
 - The flaky `refreshUsSymbols` DB test: it assumed the seed was fresh; a day after `supabase start` it wasn't.
+- `_shared` 14 → 9 modules: `net.ts` (errors, fetch, apify: calling upstreams), `ops.ts` (+ rows, deadline, sources:
+  what every run uses). `chunk.ts` stays shared (only Telegram uses it now; X and YouTube may later).
 
 ## Open
 - Cold calls (+2.2–3.5 s each, every tool): keep-warm ping vs. moving the project to `us-east-1`. A ping keeps workers

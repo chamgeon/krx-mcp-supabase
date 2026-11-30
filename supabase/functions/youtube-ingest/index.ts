@@ -16,9 +16,7 @@
 
 import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
-import { monitored, refuse } from '../_shared/ops.ts'
-import { deadline } from '../_shared/deadline.ts'
-import { isDue } from '../_shared/sources.ts'
+import { deadline, isDue, monitored, refuse } from '../_shared/ops.ts'
 import { alertingFailures, apifyTranscripts, pollChannel, type PollResult, transcriptBatch, type TranscriptSummary } from '../_shared/youtube.ts'
 
 // The run's budget (150 s in all): no channel's poll starts after POLLS_BY_MS (a hung feed takes ~18 s: 3 tries of 5 s),

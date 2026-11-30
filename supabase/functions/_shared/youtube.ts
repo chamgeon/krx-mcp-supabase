@@ -8,10 +8,8 @@
 // Used by youtube-ingest (scheduled polling). Tables: supabase/migrations/20261120000000_youtube.sql.
 
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.119.0'
-import { runActor } from './apify.ts'
-import { readableError } from './errors.ts'
-import { fetchRetry } from './fetch.ts'
-import { FAILING_AFTER } from './sources.ts'
+import { fetchRetry, readableError, runActor } from './net.ts'
+import { FAILING_AFTER } from './ops.ts'
 
 // A channel's first poll keeps only its newest videos; later polls keep everything newer than the oldest stored
 export const BACKFILL_VIDEOS = 5

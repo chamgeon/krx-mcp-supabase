@@ -6,8 +6,8 @@ import {
   alertingFailures, BACKFILL_VIDEOS, clock, fetchFeed, FEED_ATTEMPTS, entriesToStore, type FeedEntry, GIVE_UP_AFTER_MS, outcomeOf, parseFeed, resolveChannel, RETRY_MINUTES,
   type Segment, transcriptMatches, transcriptPart,
 } from './youtube.ts'
-import { NetworkError } from './fetch.ts'
-import { FAILING_AFTER } from './sources.ts'
+import { NetworkError } from './net.ts'
+import { FAILING_AFTER } from './ops.ts'
 
 // Trimmed copy of youtube.com/feeds/videos.xml (only the parts parseFeed reads), with a Short and a broken entry
 const FEED = `<?xml version="1.0" encoding="UTF-8"?>

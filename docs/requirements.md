@@ -92,7 +92,7 @@ column points at the test that proves it, or is empty where none exists yet.
 | FR-ING-4 | M | A failed run sends a Telegram alert immediately, at most one per job per hour. | db_test: "monitored: a failure alerts once per hour" |
 | FR-ING-5 | M | A daily report at 18:00 KST summarizes ingest runs. | `pipeline-report/report_test.ts` |
 | FR-ING-6 | M | A run stopped at the Edge Function time limit (so it never completes its row) is marked failed and alerted within 5 minutes, with the progress it had saved. | db_test: "a run stopped at the time limit is marked failed and alerted" |
-| FR-ING-7 | S | Errors in alerts and `last_error` are readable: an HTML error page from a gateway is reduced to its title. | `_shared/errors_test.ts`; db_test: "an HTML error page is recorded and alerted as its title" |
+| FR-ING-7 | S | Errors in alerts and `last_error` are readable: an HTML error page from a gateway is reduced to its title. | `_shared/net_test.ts`; db_test: "an HTML error page is recorded and alerted as its title" |
 
 ---
 

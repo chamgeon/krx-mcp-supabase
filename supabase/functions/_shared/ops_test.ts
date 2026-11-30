@@ -1,8 +1,8 @@
 // Unit tests for the ingest run record and alerts (ops.ts): what is stored and said about a run.
 // Run from the repo root: deno task test
 
-import { assertEquals } from 'jsr:@std/assert@1.0.19'
-import { errorOf, kstTime, summaryOf } from './ops.ts'
+import { assertEquals, assertRejects } from 'jsr:@std/assert@1.0.19'
+import { allRows, deadline, errorOf, FAILING_AFTER, FAILING_RETRY_MS, isDue, isFailing, kstTime, PAGE_ROWS, summaryOf } from './ops.ts'
 
 Deno.test('errorOf: each ingest function reports failures its own way', () => {
   // kis-ingest
@@ -50,4 +50,53 @@ Deno.test('errorOf: a Telegram poll that stopped early is named first', () => {
     }),
     't.me unreachable: 2 channels in a row gave no answer; a: no answer in 10 s; b: no answer in 10 s',
   )
+})
+
+// A table of n rows served like PostgREST: at most PAGE_ROWS per request, whatever range is asked for
+const table = (n: number) => {
+  const asked: [number, number][] = []
+  const page = (from: number, to: number) => {
+    asked.push([from, to])
+    const rows = Array.from({ length: Math.max(0, Math.min(n, to + 1) - from) }, (_, i) => from + i).slice(0, PAGE_ROWS)
+    return Promise.resolve({ data: rows, error: null })
+  }
+  return { page, asked }
+}
+
+Deno.test('allRows: pages past 1,000 rows until a short page', async () => {
+  const t = table(2406)
+  const rows = await allRows(t.page)
+  assertEquals([rows.length, rows[0], rows[2405]], [2406, 0, 2405])
+  assertEquals(t.asked, [[0, 999], [1000, 1999], [2000, 2999]])
+})
+
+Deno.test('allRows: an exact multiple of the page size takes one more, empty request; none is one request', async () => {
+  const t = table(2000)
+  assertEquals((await allRows(t.page)).length, 2000)
+  assertEquals(t.asked.length, 3)
+  const e = table(0)
+  assertEquals([(await allRows(e.page)).length, e.asked.length], [0, 1])
+})
+
+Deno.test('allRows: an error on any page throws', async () => {
+  let n = 0
+  const page = () => Promise.resolve(n++ ? { data: null, error: { message: 'timeout' } } : { data: Array(PAGE_ROWS).fill(0), error: null })
+  await assertRejects(() => allRows(page), Error, 'timeout')
+})
+
+Deno.test('isDue: a source is failing only after FAILING_AFTER bad polls in a row, then polled hourly', () => {
+  const now = Date.parse('2026-11-30T07:00:00Z')
+  const ago = (ms: number) => new Date(now - ms).toISOString()
+  assertEquals(isDue({ poll_errors: FAILING_AFTER - 1, last_polled_at: ago(60_000) }, now), true)
+  assertEquals(isDue({ poll_errors: FAILING_AFTER, last_polled_at: ago(60_000) }, now), false)
+  assertEquals(isDue({ poll_errors: FAILING_AFTER, last_polled_at: ago(FAILING_RETRY_MS + 1) }, now), true)
+  assertEquals(isDue({ poll_errors: 9, last_polled_at: null }, now), true)
+  assertEquals([isFailing({ poll_errors: 2, last_polled_at: null }), isFailing({ poll_errors: 3, last_polled_at: null })], [false, true])
+})
+
+Deno.test('deadline: passed once its time is up; left never below 0', () => {
+  const past = deadline(1000, Date.now() - 2000)
+  assertEquals([past.passed(), past.left(), past.elapsed() >= 2000], [true, 0, true])
+  const future = deadline(60_000)
+  assertEquals([future.passed(), future.left() > 59_000], [false, true])
 })

@@ -14,7 +14,7 @@ import {
   symbolFileUrl, type UsSymbol,
 } from '../_shared/gate.ts'
 import { CHUNK_POSTS_OVER, chunkPost } from '../_shared/chunk.ts'
-import { allRows } from '../_shared/rows.ts'
+import { allRows } from '../_shared/ops.ts'
 
 export const GATE_BATCH = 40 // posts per run: ~10 s at 8 calls at a time; a backlog of 1,000 posts drains in ~2 hours
 export const GATE_MAX = 500 // posts in one gate-only run (?gate=N), within the deadline below

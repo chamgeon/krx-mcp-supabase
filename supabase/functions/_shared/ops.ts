@@ -1,4 +1,6 @@
-// Operations: a record of every ingest run (public.ingest_runs) and Telegram messages to the operator.
+// Operations: a record of every ingest run (public.ingest_runs) and Telegram messages to the operator; below them,
+// what every run uses: the secret check, reading every row of a query, the run's time budget, and when a polled
+// source counts as failing (merged in from rows.ts, deadline.ts and sources.ts on 2026-11-30).
 //
 // Each ingest function wraps its handler in monitored(): the run is recorded with its outcome, and a failed run sends
 // an immediate Telegram alert, at most one per job per hour, so a broken key doesn't send one every 5 minutes. The
@@ -14,7 +16,7 @@
 // with the bot). Without them nothing is sent; the message is logged instead.
 
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.119.0'
-import { readableError } from './errors.ts'
+import { readableError } from './net.ts'
 
 const ALERT_EVERY_MS = 3600_000
 // The free plan's Edge Function wall-clock limit is 150 s (pg_net's timeout in sql/cron.example.sql is the same); a
@@ -234,4 +236,65 @@ async function record(
     ? await supabase.from('ingest_runs').update(outcome).eq('id', id)
     : await supabase.from('ingest_runs').insert({ job, started_at: startedAt.toISOString(), ...outcome })
   if (saveError) throw new Error(saveError.message)
+}
+
+// ---- Reading every row ----------------------------------------------------------------------------------------------
+//
+// PostgREST answers at most 1,000 rows (Supabase's max_rows), whatever `.limit()` asks
+// for, and says nothing when it cuts: a query that may pass 1,000 rows has to page. (The 18:00 report read
+// ingest_runs with .limit(5000) and lost every run after the 1,000th, log 2026-11-28.)
+
+export const PAGE_ROWS = 1000
+
+type Page<T> = (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>
+
+/** Every row of a query, PAGE_ROWS at a time. `page(from, to)` is the query with `.range(from, to)` and a stable order. */
+export async function allRows<T>(page: Page<T>): Promise<T[]> {
+  const out: T[] = []
+  for (let from = 0; ; from += PAGE_ROWS) {
+    const { data, error } = await page(from, from + PAGE_ROWS - 1)
+    if (error) throw new Error(error.message)
+    out.push(...(data ?? []))
+    if ((data ?? []).length < PAGE_ROWS) return out
+  }
+}
+
+// ---- A run's time budget --------------------------------------------------------------------------------------------
+//
+// An Edge Function is stopped 150 s after it started (log 2026-11-21: a stopped run records
+// nothing itself; sweepKilled above marks it later), so each step that can take long (a slow upstream, an Apify run of
+// up to 110 s) asks first whether there is time left, and work it skips is done by the next run, 5 minutes later.
+
+export const RUN_LIMIT_MS = 150_000
+
+export type Deadline = { at: number; passed: () => boolean; left: () => number; elapsed: () => number }
+
+/** A deadline `ms` after `start` (default: now). */
+export function deadline(ms: number, start = Date.now()): Deadline {
+  const at = start + ms
+  return {
+    at,
+    passed: () => Date.now() >= at,
+    left: () => Math.max(0, at - Date.now()),
+    elapsed: () => Date.now() - start,
+  }
+}
+
+// ---- When a polled source is failing --------------------------------------------------------------------------------
+//
+// When a polled source (a Telegram channel, a YouTube channel) counts as failing. Its row keeps `poll_errors` (bad
+// polls in a row, 0 after a good one) and `last_polled_at`. Shared so the rule is the same everywhere: one upstream
+// hiccup isn't a failing source (log 2026-11-27: YouTube's feed 503s), and a dead one isn't polled every 5 minutes.
+
+// Failing after this many bad polls in a row: polled at most once per FAILING_RETRY_MS, and its failures alert
+export const FAILING_AFTER = 3
+export const FAILING_RETRY_MS = 3600_000
+
+export type PollState = { poll_errors: number; last_polled_at: string | null }
+
+export const isFailing = (s: PollState) => s.poll_errors >= FAILING_AFTER
+
+/** Whether a source is polled this run: always unless it is failing, and then once an hour. */
+export function isDue(s: PollState, now = Date.now()): boolean {
+  return !isFailing(s) || !s.last_polled_at || now - Date.parse(s.last_polled_at) > FAILING_RETRY_MS
 }

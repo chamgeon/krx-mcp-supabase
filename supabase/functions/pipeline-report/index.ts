@@ -7,8 +7,7 @@
 
 import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
-import { monitored, refuse, sendTelegram } from '../_shared/ops.ts'
-import { allRows } from '../_shared/rows.ts'
+import { allRows, monitored, refuse, sendTelegram } from '../_shared/ops.ts'
 import { buildReport, reportWindowEnd, type Run } from './report.ts'
 
 const KEEP_RUNS_DAYS = 90
@@ -43,7 +42,7 @@ Deno.serve(monitored('pipeline-report', supabase, async (req) => {
   const newestOf = (table: string, column: string) =>
     supabase.from(table).select(column).not(column, 'is', null).order(column, { ascending: false }).limit(1)
   const [runs, pending, latest, channels, ytPending, ytOldest, tgNew, xNew, ytNew, usNew] = await Promise.all([
-    // ~1,400 runs a day since 11-26: paged, as one request stops at 1,000 rows (_shared/rows.ts)
+    // ~1,400 runs a day since 11-26: paged, as one request stops at 1,000 rows (_shared/ops.ts allRows)
     allRows<Run>((a, b) =>
       supabase.from('ingest_runs').select('job, started_at, ok, summary, error')
         .gte('started_at', start.toISOString()).lt('started_at', end.toISOString())
