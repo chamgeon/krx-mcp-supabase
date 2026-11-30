@@ -1,4 +1,4 @@
-// Writing one KRX day into daily_prices (krx-ingest). Apart from index.ts so the tests can run it against a database.
+// Which KRX days to load, and writing one into daily_prices (krx-ingest). Apart from index.ts so tests can run them.
 
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.119.0'
 import type { PriceRow } from './parse.ts'
@@ -25,4 +25,27 @@ export async function writeDay(supabase: SupabaseClient, dayIso: string, rows: P
         (delErr ? `removing them failed too (${delErr.message}): the day is short` : 'removed them, retried next run'),
     )
   }
+}
+
+export type RecentDays = {
+  complete: Set<string> // YYYYMMDD: KRX's, with a full stock list (fullDays)
+  known: Set<string> // YYYYMMDD: any data, KRX's or KIS's
+  latestFinal: string | null // YYYYMMDD: KRX's latest day
+}
+
+/**
+ * A scheduled run's days, newest first: the weekdays of the 7 days before `today` (a UTC-midnight Date for the KST
+ * date) without complete KRX data. Not today: KRX publishes a day the next morning. A weekday with no data at all is
+ * a holiday once KRX has published a later day (no KIS snapshot and a later KRX day: two sources agree).
+ */
+export function defaultTargets(today: Date, days: RecentDays): string[] {
+  const targets: string[] = []
+  for (let back = 1; back <= 7; back++) {
+    const d = new Date(today.getTime() - back * 86400000)
+    const day = d.toISOString().slice(0, 10).replace(/-/g, '')
+    if (d.getUTCDay() === 0 || d.getUTCDay() === 6 || days.complete.has(day)) continue
+    if (!days.known.has(day) && days.latestFinal && days.latestFinal > day) continue
+    targets.push(day)
+  }
+  return targets
 }

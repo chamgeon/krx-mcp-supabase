@@ -39,7 +39,7 @@ import { isDue, monitored, refuse, sendTelegram } from '../_shared/ops.ts'
 import Anthropic from 'npm:@anthropic-ai/sdk@1.5.0'
 import { channelAlerts } from './alerts.ts'
 import { GATE_MAX, gateBatch, type GateSummary, refreshUsSymbols } from './gating.ts'
-import { pollChannels, POLL_DEADLINE_MS } from './polling.ts'
+import { POLL_CONCURRENCY, pollChannels, POLL_DEADLINE_MS } from './polling.ts'
 
 const INGEST_SECRET = Deno.env.get('INGEST_SECRET')!
 const HERE_REGION = Deno.env.get('SB_REGION') || null // set by Supabase; unset locally
@@ -88,7 +88,7 @@ const ingest = monitored('telegram-ingest', supabase, async (req) => {
   const { results, not_polled, stopped } = await pollChannels(
     due.map((c) => c.username),
     (channel) => syncChannel(supabase, channel),
-    { deadline: runStart + POLL_DEADLINE_MS, pauseMs: CHANNEL_PAUSE_MS },
+    { deadline: runStart + POLL_DEADLINE_MS, pauseMs: CHANNEL_PAUSE_MS, concurrency: POLL_CONCURRENCY },
   )
 
   // When Telegram is unreachable the run's own alert says so once; per-channel "started failing" would be noise

@@ -12,7 +12,7 @@
 --               the 16:00–20:00 after-market (continuous trading since 2026-09-14, replacing 시간외 단일가):
 --               the after-market price becomes the live close; 20:05 takes its last price. Each run overwrites
 --               the day, and holidays are skipped.
---   krx-ingest  07:00–08:30 KST          (22:00–23:30 UTC)        daily, every 30 min
+--   krx-ingest  08:00–10:30 KST          (23:00–01:30 UTC)        daily, every 30 min (KRX publishes ~08:00)
 --               KRX official data, published the next morning, into daily_prices; the prices view shows it in
 --               place of the day's KIS rows. Also fetches any weekday from the last 7 days that still has no
 --               KRX data.
@@ -85,9 +85,11 @@ select cron.schedule(
   $$
 );
 
+-- 08:00–10:30 KST: KRX publishes the previous day at ~08:00 (the 07:00 and 07:30 runs never found it), and late
+-- publishing has five more chances (until 11-30: 07:00–08:30, one after 08:00)
 select cron.schedule(
   'krx-ingest-morning',
-  '0,30 22-23 * * *',
+  '0,30 23,0-1 * * *',
   $$
   select net.http_post(
     url := 'https://<PROJECT_REF>.supabase.co/functions/v1/krx-ingest',
@@ -97,6 +99,14 @@ select cron.schedule(
     timeout_milliseconds := 150000
   );
   $$
+);
+
+-- pg_cron's own log of every job run (cron.job_run_details) is never cleaned up by pg_cron: ~1,450 rows a day. The
+-- functions' outcomes are in public.ingest_runs (30 days); a week of pg_cron's is enough to check that jobs started.
+select cron.schedule(
+  'cron-history-cleanup',
+  '20 9 * * *', -- 18:20 KST, after the report
+  $$ delete from cron.job_run_details where end_time < now() - interval '7 days' $$
 );
 
 select cron.schedule(

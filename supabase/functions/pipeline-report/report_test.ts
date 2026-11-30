@@ -42,7 +42,7 @@ const every = (job: string, fromIso: string, stepMin: number, count: number, sum
 const kisDay = [...every('kis-ingest', at('09:05'), 5, 76, () => ({ date: '20261117', rows: 2771 })), kis('15:40'), kis('17:05')]
   .map((r) => ({ ...r, summary: { ...r.summary, as_of: r.started_at } }))
 const fullDay: Run[] = [
-  ...every('krx-ingest', '2026-11-16T22:00:00Z', 30, 4, (i) => (i ? krx.summary : krx.summary)),
+  ...every('krx-ingest', '2026-11-16T23:00:00Z', 30, 6, () => krx.summary),
   ...kisDay,
   ...every('telegram-ingest', '2026-11-16T09:00:00Z', 5, 288, (i) => ({ new_posts: i === 0 ? 3 : i === 1 ? 2 : 0 })),
   ...every('x-ingest', '2026-11-16T09:04:00Z', 5, 288, (i) => ({ accounts: 5, new_posts: i === 0 ? 4 : 0 })),
@@ -79,7 +79,7 @@ Deno.test('a healthy trading day', () => {
     '✅ X: 288 polls, 4 new posts from 5 accounts, newest 11-17 15:10',
     '✅ YouTube: 288 polls, 2 new videos, 2 transcripts fetched',
     '✅ Markets: KR 204 runs, last 17:56; KR bonds 18:30; US 108 runs, last 06:58, 651 stocks; gold/silver/BTC 144 runs, last 17:57',
-    '✅ Schedule: 1,326 of 1,326 scheduled runs ok',
+    '✅ Schedule: 1,328 of 1,328 scheduled runs ok',
     '✅ No failed runs since yesterday 18:00',
   ].join('\n'))
 })
@@ -168,7 +168,7 @@ Deno.test('weekend and weekday holiday: short "market closed" report, no KIS lin
 
 Deno.test('jobs that never ran are flagged', () => {
   const text = buildReport({ ...healthy, runs: [kis('15:40')] })
-  assertStringIncludes(text, "❌ KRX: krx-ingest didn't run (07:00–08:30)")
+  assertStringIncludes(text, "❌ KRX: krx-ingest didn't run (08:00–10:30)")
   assertStringIncludes(text, "❌ Telegram: telegram-ingest didn't run")
   assertStringIncludes(text, "❌ YouTube: youtube-ingest didn't run")
   assertStringIncludes(text, "❌ Markets: market-ingest-live didn't run; market-ingest-bonds didn't run; market-ingest-us didn't run; market-ingest-global didn't run")

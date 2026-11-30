@@ -4,9 +4,12 @@
 // kis-ingest's rows for the same day stay in live_prices (the prices view shows KRX's once it has the day; pipeline-report
 // deletes old live_prices days).
 //
-//   POST /functions/v1/krx-ingest                         -> today + any weekday in the last 7 days not yet from KRX
+//   POST /functions/v1/krx-ingest                         -> any weekday of the last 7 days (not today) not yet from KRX
 //   POST /functions/v1/krx-ingest?date=20261008           -> (re)load one day
 //   POST /functions/v1/krx-ingest?from=20260901&to=20261010 -> backfill a range (weekdays only)
+//
+// Days are loaded two at a time, newest first, and none starts after 110 s: the rest are listed as `deferred` (for a
+// range, call again from there).
 //
 // KOSPI and KOSDAQ are fetched in parallel. The cron job calls this function with `x-region: ap-northeast-2`
 // (sql/cron.example.sql), so it runs in Seoul next to KRX: a day's two answers are large, and from Mumbai a loading run
@@ -17,9 +20,9 @@
 import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { krxDayProblems, krxItems, parseKrxRows, type PriceRow, toIsoDate } from './parse.ts'
-import { monitored, refuse, type RunContext } from '../_shared/ops.ts'
+import { deadline, monitored, refuse, type RunContext } from '../_shared/ops.ts'
 import { fullDays } from '../_shared/validate.ts'
-import { writeDay } from './write.ts'
+import { defaultTargets, writeDay } from './write.ts'
 
 const KRX_BASE = 'https://data-dbg.krx.co.kr/svc/apis/sto'
 const MARKETS = [
@@ -104,22 +107,32 @@ async function previousDayCount(dayIso: string): Promise<number | null> {
   return data?.[0]?.row_count ?? null
 }
 
-// Days whose rows all come from KRX, and are complete: a day far short of its neighbours' stock count was written in
-// part, and is fetched again (fullDays, _shared/validate.ts). The baseline looks a week further back than the window.
-async function finalDates(fromIso: string, toIso: string): Promise<Set<string>> {
+// The days from fromIso to toIso: `complete` ones (KRX's, not far short of their neighbours' stock count: a day written
+// in part is fetched again, fullDays in _shared/validate.ts; the baseline looks a week further back), every `known`
+// one (KRX's or KIS's), and the latest KRX day (YYYYMMDD each)
+async function recentDays(fromIso: string, toIso: string) {
   const baseline = new Date(Date.parse(fromIso) - 7 * 86400000).toISOString().slice(0, 10)
   const { data, error } = await supabase
     .from('available_dates')
-    .select('bas_dd, row_count')
-    .eq('final', true)
+    .select('bas_dd, row_count, final')
     .gte('bas_dd', baseline)
     .lte('bas_dd', toIso)
   if (error) throw new Error(error.message)
-  return new Set(fullDays(data ?? []).filter((d) => d.bas_dd >= fromIso).map((d) => String(d.bas_dd).replace(/-/g, '')))
+  const ymdOf = (iso: string) => String(iso).replace(/-/g, '')
+  const finals = (data ?? []).filter((d) => d.final)
+  return {
+    complete: new Set(fullDays(finals).filter((d) => d.bas_dd >= fromIso).map((d) => ymdOf(d.bas_dd))),
+    known: new Set((data ?? []).map((d) => ymdOf(d.bas_dd))),
+    latestFinal: finals.map((d) => ymdOf(d.bas_dd)).sort().pop() ?? null,
+  }
 }
 
 // Every run is recorded in ingest_runs, and a failure alerts the operator on Telegram (../_shared/ops.ts)
+const DAYS_AT_ONCE = 2
+const START_BY_MS = 110_000
+
 Deno.serve(monitored('krx-ingest', supabase, async (req, run: RunContext) => {
+  const runStart = Date.now()
   const denied = refuse(req, INGEST_SECRET)
   if (denied) return denied
 
@@ -136,32 +149,41 @@ Deno.serve(monitored('krx-ingest', supabase, async (req, run: RunContext) => {
       if (!isWeekend(d)) targets.push(ymd(d))
     }
   } else {
-    // Default: any weekday in the last 7 days without KRX data yet (missing, or only KIS's provisional
-    // rows), plus today (always re-fetched, so the latest run wins once KRX publishes final numbers)
+    // Default: the weekdays of the last 7 days without complete KRX data yet, newest first. Not today: KRX publishes a
+    // day the next morning (~08:00), so a morning run never finds today, and asking took 20–35 s of the 08:00 runs
+    // (until 11-30). A weekday is skipped as a holiday when nothing has it (no KIS snapshot either) and KRX already
+    // published a later day: two sources agree, so one wrong answer can't make a trading day be skipped for good.
     const today = todayKst()
     const start = new Date(today.getTime() - 7 * 86400000)
-    const have = await finalDates(toIsoDate(ymd(start)), toIsoDate(ymd(today)))
-    for (let d = start; d < today; d = new Date(d.getTime() + 86400000)) {
-      if (!isWeekend(d) && !have.has(ymd(d))) targets.push(ymd(d))
-    }
-    if (!isWeekend(today)) targets.push(ymd(today))
+    targets = defaultTargets(today, await recentDays(toIsoDate(ymd(start)), toIsoDate(ymd(today))))
   }
 
   const results: Record<string, number | string> = {}
   const timings: { ran_in: string | null; days: Record<string, DayTimings> } = { ran_in: HERE_REGION, days: {} }
-  for (const t of targets) {
-    const dt: DayTimings = { krx: [] }
-    timings.days[t] = dt
-    try {
-      results[t] = await ingestDay(t, dt)
-    } catch (e) {
-      results[t] = `error: ${(e as Error).message}`
-      if (String(e).includes('429')) break
+  // DAYS_AT_ONCE days at a time (a call takes 10–40 s, one after another 4–5 days passed the 150 s limit), and none
+  // starts after START_BY_MS: the rest are the next run's, 30 minutes later
+  const startBy = deadline(START_BY_MS, runStart)
+  let next = 0
+  let stop = false
+  const worker = async () => {
+    while (!stop && next < targets.length && !startBy.passed()) {
+      const t = targets[next++]
+      const dt: DayTimings = { krx: [] }
+      timings.days[t] = dt
+      try {
+        results[t] = await ingestDay(t, dt)
+      } catch (e) {
+        results[t] = `error: ${(e as Error).message}`
+        if (String(e).includes('429')) stop = true // KRX's daily limit: the other days would fail the same way
+      }
+      await run.progress({ done: Object.keys(results).length, of: targets.length, timings })
     }
-    await run.progress({ done: Object.keys(results).length, of: targets.length, timings })
   }
+  await Promise.all(Array.from({ length: Math.min(DAYS_AT_ONCE, targets.length) }, worker))
+  const deferred = targets.filter((t) => !(t in results))
+
   // Non-2xx when any day failed, so the failure shows up in the function logs and net._http_response
   // instead of hiding behind a 200 (a 401 from an expired KRX key went unnoticed for two weeks this way).
   const failed = Object.values(results).some((r) => typeof r === 'string')
-  return Response.json({ targets, results, timings }, { status: failed ? 500 : 200 })
+  return Response.json({ targets, results, ...(deferred.length ? { deferred } : {}), timings }, { status: failed ? 500 : 200 })
 }))

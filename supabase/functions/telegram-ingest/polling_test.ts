@@ -3,7 +3,7 @@
 
 import { assertEquals } from 'jsr:@std/assert@1.0.19'
 import type { SyncResult } from '../_shared/telegram.ts'
-import { OUTAGE_AFTER, pollChannels } from './polling.ts'
+import { OUTAGE_AFTER, POLL_CONCURRENCY, pollChannels } from './polling.ts'
 
 const ok = (channel: string): SyncResult => ({ channel, ok: true, new_posts: 0, pages: 1 })
 const down = (channel: string): SyncResult => ({ channel, ok: false, new_posts: 0, pages: 1, error: 'no answer in 10 s', unreachable: true })
@@ -35,4 +35,30 @@ Deno.test('pollChannels: no channel starts after the deadline', async () => {
   assertEquals(out.results.map((r) => r.channel), ['a', 'b', 'c']) // started at 0, 25 and 50 s
   assertEquals(out.not_polled, ['d', 'e'])
   assertEquals(out.stopped?.reason, 'deadline')
+})
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+Deno.test('pollChannels: several channels at a time; every channel once; never more in flight than asked', async () => {
+  const many = Array.from({ length: 12 }, (_, i) => `ch${i}`)
+  let inFlight = 0, most = 0
+  const t0 = performance.now()
+  const out = await pollChannels(many, async (c) => {
+    most = Math.max(most, ++inFlight)
+    await wait(30)
+    inFlight--
+    return ok(c)
+  }, { deadline: Infinity, concurrency: POLL_CONCURRENCY })
+  const ms = performance.now() - t0
+  assertEquals([out.results.length, new Set(out.results.map((r) => r.channel)).size, most, out.stopped], [12, 12, POLL_CONCURRENCY, undefined])
+  assertEquals(ms < 12 * 30, true) // 3 rounds of 30 ms, not 12
+})
+
+Deno.test('pollChannels: in parallel, an outage still stops the loop; channels already started finish', async () => {
+  const asked: string[] = []
+  const out = await pollChannels(ALL, async (c) => (asked.push(c), await wait(10), down(c)), { deadline: Infinity, concurrency: 2 })
+  assertEquals(out.stopped?.reason, 'unreachable')
+  // a fails (1 in a row) while b is in flight, so c starts; b fails (2): nothing new starts, c finishes
+  assertEquals(asked, ['a', 'b', 'c'])
+  assertEquals(out.not_polled, ['d', 'e'])
 })

@@ -54,7 +54,7 @@ export function expectedRuns(dow: number): Record<string, number> {
   const weekday = dow >= 1 && dow <= 5
   const prevWeekday = dow >= 2 && dow <= 6 // yesterday was Mon–Fri
   return {
-    'krx-ingest': 4, // 0,30 22-23 * * *
+    'krx-ingest': 6, // 0,30 23,0-1 * * *: 08:00–10:30 KST
     'market-ingest-bonds': prevWeekday ? 1 : 0, // 30 9 * * 1-5: yesterday 09:30 UTC
     'market-ingest-global': 144, // 7-57/10 * * * *
     'market-ingest-live': (prevWeekday ? 96 : 0) + (weekday ? 108 : 0), // 1-59/5 0-16 * * 1-5: yesterday 09–16, today 00–08
@@ -290,7 +290,7 @@ export function buildReport({ end, runs, pendingKrxDays, krxLatest, channelError
   // KRX: the official data for earlier days should be in by now (published ~08:00 the next morning)
   const krxRuns = of('krx-ingest')
   if (!krxRuns.length) {
-    lines.push("❌ KRX: krx-ingest didn't run (07:00–08:30)")
+    lines.push("❌ KRX: krx-ingest didn't run (08:00–10:30)")
   } else if (pendingKrxDays.length) {
     lines.push(`❌ KRX official: ${pendingKrxDays.map((d) => d.slice(5)).join(', ')} not loaded (only KIS data)`)
   } else {

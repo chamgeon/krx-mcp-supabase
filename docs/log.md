@@ -239,6 +239,19 @@ What was done and why. Oldest first; new entries go at the bottom.
   date says which).
 - Not done (decided): catching up an X account that hit the per-run cap; it's flagged in the report.
 
+## 2026-11-30 — Audit group 3: retention, KRX schedule, Telegram in parallel
+- `ingest_runs` kept 30 days (was 90; recent failures are what's looked at), and a new pg_cron job,
+  `cron-history-cleanup` (18:20 KST), keeps 7 days of `cron.job_run_details` (14,243 rows, 9.4 MB since 10-11).
+- KRX: the 07:00/07:30 runs never found the day (KRX publishes ~08:00), and the 08:00 run also asked for today, which
+  is never there in the morning: 20–35 s of its 50–79 s. Now: cron 08:00–10:30 KST (`0,30 23,0-1 * * *`, applied),
+  no today, newest day first, 2 at a time, none started after 110 s (`deferred`). A weekday with no data at all is
+  a holiday once KRX has a later day (KIS's "not a trading day" alone isn't trusted: wrong once, a day would be
+  skipped for good).
+- Telegram: 4 channels polled at a time (one after another reached the 60 s deadline at ~35 channels; 50 allowed).
+  The outage rule counts in the order channels finish.
+- Decided not to do: an outside check that the report arrives (the operator watches for it); Telegram bursts of
+  more than 100 posts between polls (5 pages of 20: ~30 h of the busiest channel).
+
 ## Open
 - Cold calls (+2.2–3.5 s each, every tool): keep-warm ping vs. moving the project to `us-east-1`. A ping keeps workers
   alive but probably not the DB connection (a 60 s pause already pays ~400–600 ms). Also `screen_stocks`' cold SQL
@@ -249,7 +262,3 @@ What was done and why. Oldest first; new entries go at the bottom.
 - After the 11-30 18:00 report: the oldest `live_prices` day should be 11-20 (11-19 is kept until then: 10 days).
 - Markets: the 18:30 국고채 value is the day's final one; Yahoo 429s over a full US session (the `us` set first ran on
   Thanksgiving; Monday 11-30). Not collected: BOK base rate (ECOS key), US 2Y (Treasury.gov daily).
-- Audit 11-28 (5 agents):
-  - Group 3: an outside check that the report arrives; `ingest_runs` retention (~110 MB at 90 days) and
-    `cron.job_run_details` cleanup; KRX targets in parallel with holidays skipped and later cron slots; Telegram
-    polls in parallel (60 s deadline at ~35 channels) and a >100-post burst per poll is dropped.

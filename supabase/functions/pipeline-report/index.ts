@@ -10,7 +10,7 @@ import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { allRows, monitored, refuse, sendTelegram } from '../_shared/ops.ts'
 import { buildReport, reportWindowEnd, type Run } from './report.ts'
 
-const KEEP_RUNS_DAYS = 90
+const KEEP_RUNS_DAYS = 30 // recent failures are what's looked at (90 until 11-30: ~110 MB at ~1,450 runs a day)
 // kis-ingest's days in live_prices: the prices view shows KRX's rows for a day once it has them, so older KIS days only
 // matter while KRX is late. Kept 10 days, so a KRX outage of a week still has KIS's closes to fall back on.
 const KEEP_LIVE_DAYS = 10

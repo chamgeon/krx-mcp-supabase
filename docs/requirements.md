@@ -228,7 +228,7 @@ Responses go into an LLM's context window, so size is a cost and a quality issue
 | CAP-1 | M | Database ≤ 400 MB (80% of the 500 MB free limit); alert when exceeded | 283 MB (57%) | ✅ |
 | CAP-2 | M | KRX API calls ≤ 10,000 per day, including backfill | | ✅ |
 | CAP-3 | M | KIS calls stay under the per-second limit; on a limit error, back off and retry | `_shared/kis.ts` | ✅ |
-| CAP-4 | S | `ingest_runs` keeps 90 days, `live_prices` 10 days; `tool_calls` is kept in full (few users, and it's the usage record) | ingest 90 d, live 10 d (pipeline-report) | ✅ |
+| CAP-4 | S | `ingest_runs` keeps 30 days, `live_prices` 10 days, `cron.job_run_details` 7 days; `tool_calls` is kept in full (few users, and it's the usage record) | ingest 30 d, live 10 d (pipeline-report), cron 7 d (`cron-history-cleanup`) | ✅ |
 | CAP-5 | S | Monthly Edge Function invocations ≤ 80% of the free quota | | ❔ |
 | CAP-6 | M | Running cost stays under $1/month: the Supabase free plan, plus the Anthropic API for the Telegram gate | gate ~$0.37/month at ~90 posts/day (Haiku 5.5, measured on 741 posts, 2026-11-19) | ❔ after a month live |
 
