@@ -7,10 +7,10 @@
 //
 // Never runs against production: the URL must be localhost (these tests insert and delete rows).
 
-import { assert, assertEquals } from 'jsr:@std/assert@1.0.19'
+import { assert, assertEquals, assertStringIncludes } from 'jsr:@std/assert@1.0.19'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { analyze, type Row } from '../functions/mcp/analyze.ts'
-import { KILLED_ERROR, monitored, sweepKilled } from '../functions/_shared/ops.ts'
+import { KILLED_ERROR, monitored, sweepKilled, refuse, SECRET_HEADER, WRONG_SECRET } from '../functions/_shared/ops.ts'
 
 const URL = Deno.env.get('LOCAL_SUPABASE_URL') ?? 'http://127.0.0.1:54321'
 // The service role key every local Supabase stack uses (public demo value, not a secret)
@@ -501,6 +501,24 @@ Deno.test('monitored: a run is recorded with its answer; a request without the s
   }
 })
 
+Deno.test('monitored: a wrong secret (our cron after a secret change) is a failed run and alerts; none is not a run', async () => {
+  const job = `test-${crypto.randomUUID()}`
+  try {
+    const guarded = monitored(job, db, (req) => Promise.resolve(refuse(req, 'right') ?? Response.json({ ok: true })))
+    const { alerts } = await withTelegramStub(async () => {
+      assertEquals((await guarded(new Request('http://x'))).status, 401) // a stranger: no row
+      assertEquals((await guarded(new Request('http://x', { headers: { [SECRET_HEADER]: 'old' } }))).status, 401)
+      assertEquals((await guarded(new Request('http://x', { headers: { [SECRET_HEADER]: 'right' } }))).status, 200)
+    })
+    const runs = await runsOf(job)
+    assertEquals(runs.map((r) => [r.ok, r.status, r.error, r.alerted]), [[false, 401, WRONG_SECRET, true], [true, 200, null, false]])
+    assertEquals(alerts.length, 1)
+    assertStringIncludes(alerts[0], 'wrong x-ingest-secret')
+  } finally {
+    await db.from('ingest_runs').delete().eq('job', job)
+  }
+})
+
 Deno.test('monitored: a failure alerts once per hour; a thrown error is a failed run', async () => {
   const job = `test-${crypto.randomUUID()}`
   try {
@@ -803,7 +821,9 @@ Deno.test('refreshUsSymbols: replaces the list daily, refuses a list that came b
       : file(['MS|Morgan Stanley Common Stock|N|MS|N|100|N|MS'], OTHER)))) as unknown as typeof fetch
   const { data: before } = await db.from('us_symbols').select('ticker, name, exchange')
   try {
-    // fresh list (seeded now): nothing to do
+    // a fresh list: nothing to do. Marked fresh here: the seed's own time is when the local stack was reset, so a day
+    // later it would be due, and this step would replace it (the test failed once per stack start until 11-30)
+    await db.from('us_symbols').update({ updated_at: new Date().toISOString() }).neq('ticker', '')
     assertEquals(await refreshUsSymbols(db, fetcher(many)), { refreshed: false })
     await db.from('us_symbols').update({ updated_at: '2026-01-01T00:00:00Z' }).neq('ticker', '')
     // a cut list is refused and the stored one kept

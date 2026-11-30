@@ -1,6 +1,7 @@
 // KIS (한국투자증권) Open API client shared by kis-ingest and mcp.
 
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.119.0'
+import { fetchRetry } from './fetch.ts'
 
 const KIS_BASE = 'https://openapi.koreainvestment.com:9443'
 const KIS_APP_KEY = Deno.env.get('KIS_APP_KEY')!
@@ -84,6 +85,9 @@ export type KisGetOptions = {
 // DNS) is retried after these waits: on 2026-11-18 two kis-ingest runs failed on one such error each, mid-snapshot.
 // Every KIS call here is a read-only GET, so a retry is safe.
 const NETWORK_RETRY_MS = [500, 1000]
+// A call answers in well under a second (a run's 93 calls take ~2–15 s); until 11-30 there was no timeout at all, so a
+// hung connection would have held the run to the 150 s limit
+const KIS_TIMEOUT_MS = 10_000
 
 export async function kisGet(
   token: string,
@@ -93,11 +97,10 @@ export async function kisGet(
   opts: KisGetOptions = {},
 ) {
   const url = `${KIS_BASE}${path}?${new URLSearchParams(params)}`
-  let networkRetries = 0
   for (let attempt = 0; ; attempt++) {
     let res: Response
     try {
-      res = await fetch(url, {
+      res = await fetchRetry(url, {
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
           authorization: `Bearer ${token}`,
@@ -106,17 +109,18 @@ export async function kisGet(
           tr_id: trId,
           custtype: 'P',
         },
+      }, {
+        attempts: NETWORK_RETRY_MS.length + 1,
+        timeoutMs: KIS_TIMEOUT_MS,
+        pauseMs: NETWORK_RETRY_MS,
+        label: `${KIS_BASE}${path}`,
+        onRetry: (why) => opts.onNetworkRetry?.(new Error(why)),
       })
     } catch (e) {
       // Deno's message names the full URL (~1,000 characters of stock codes for multprice) before the cause, so the
       // query string is dropped to keep the cause readable
       const why = (e as Error).message.replaceAll(url, `${KIS_BASE}${path}`)
-      if (networkRetries < NETWORK_RETRY_MS.length) {
-        opts.onNetworkRetry?.(e as Error)
-        await sleep(NETWORK_RETRY_MS[networkRetries++])
-        continue
-      }
-      throw new KisError(`KIS ${trId}: no answer after ${networkRetries + 1} attempts: ${why}`, 0, null)
+      throw new KisError(`KIS ${trId}: no answer after ${NETWORK_RETRY_MS.length + 1} attempts: ${why}`, 0, null)
     }
     const body = await res.json().catch(() => null)
     if (res.ok && body?.rt_cd === '0') return body

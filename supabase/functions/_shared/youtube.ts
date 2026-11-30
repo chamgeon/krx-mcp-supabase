@@ -8,7 +8,10 @@
 // Used by youtube-ingest (scheduled polling). Tables: supabase/migrations/20261120000000_youtube.sql.
 
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.119.0'
+import { runActor } from './apify.ts'
 import { readableError } from './errors.ts'
+import { fetchRetry } from './fetch.ts'
+import { FAILING_AFTER } from './sources.ts'
 
 // A channel's first poll keeps only its newest videos; later polls keep everything newer than the oldest stored
 export const BACKFILL_VIDEOS = 5
@@ -21,10 +24,8 @@ export const GIVE_UP_AFTER_MS = 48 * 3600_000
 // The feed answers 503 now and then (from any IP; 3 of 12 tries on 2026-11-27): a 5xx or network error is tried again
 export const FEED_ATTEMPTS = 3
 export const FEED_RETRY_MS = 1500
-// A channel counts as failing after this many polls in a row went wrong: it is then retried at most hourly
-// (FAILING_RETRY_MS), and its failures alert. Fewer are taken as YouTube's own hiccups and only recorded.
-export const FAILING_AFTER = 3
-export const FAILING_RETRY_MS = 3600_000
+// It answers in 0.1–0.4 s; 5 s per try keeps a hung connection to ~18 s a channel (3 tries + pauses), not a whole run
+export const FEED_TIMEOUT_MS = 5_000
 export const APIFY_ACTOR = 'apihq~youtube-transcript-scraper'
 const APIFY_TIMEOUT_S = 100 // the actor's run limit; our request waits a little longer
 
@@ -67,18 +68,15 @@ export function parseFeed(xml: string): Feed {
 }
 
 export async function fetchFeed(channelId: string, fetcher: typeof fetch = fetch, retryMs = FEED_RETRY_MS): Promise<Feed> {
-  let res: Response | null = null
-  for (let attempt = 1; ; attempt++) {
-    try {
-      res = await fetcher(feedUrl(channelId), { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; kr-stock-mcp/1.0)' } })
-      if (res.status < 500 || attempt >= FEED_ATTEMPTS) break
-      await res.body?.cancel()
-    } catch (e) {
-      if (attempt >= FEED_ATTEMPTS) throw e
-    }
-    await new Promise((r) => setTimeout(r, retryMs))
-  }
-  if (!res.ok) throw new Error(`feed ${channelId}: HTTP ${res.status}${FEED_ATTEMPTS > 1 && res.status >= 500 ? ` (${FEED_ATTEMPTS} tries)` : ''}`)
+  const res = await fetchRetry(feedUrl(channelId), { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; kr-stock-mcp/1.0)' } }, {
+    attempts: FEED_ATTEMPTS,
+    timeoutMs: FEED_TIMEOUT_MS,
+    pauseMs: retryMs,
+    retry5xx: true,
+    label: `feed ${channelId}`,
+    fetcher,
+  })
+  if (!res.ok) throw new Error(`feed ${channelId}: HTTP ${res.status}${res.status >= 500 ? ` (${FEED_ATTEMPTS} tries)` : ''}`)
   const xml = await res.text()
   if (!xml.includes('<feed')) throw new Error(`feed ${channelId}: not an Atom feed`)
   return parseFeed(xml)
@@ -93,11 +91,6 @@ export function entriesToStore(entries: FeedEntry[], stored: Set<string>, oldest
 
 // `errors`: the channel's failed polls in a row after this one (0 when it went well)
 export type PollResult = { channel: string; ok: boolean; new_videos: number; errors: number; error?: string }
-
-/** Whether a channel is polled this run: always unless it is failing, and then once an hour. */
-export function channelDue(c: { poll_errors: number; last_polled_at: string | null }, now = Date.now()): boolean {
-  return c.poll_errors < FAILING_AFTER || !c.last_polled_at || now - Date.parse(c.last_polled_at) > FAILING_RETRY_MS
-}
 
 /** The failures worth an alert: channels that are now failing, not a first or second hiccup. */
 export const alertingFailures = (results: PollResult[]) => results.filter((r) => !r.ok && r.errors >= FAILING_AFTER)
@@ -164,20 +157,8 @@ export type TranscriptSource = (videoIds: string[], language: string) => Promise
 
 /** Calls the Apify actor synchronously: one run for up to 50 videos, its records as the answer. */
 export function apifyTranscripts(token: string, fetcher: typeof fetch = fetch): TranscriptSource {
-  return async (videoIds, language) => {
-    const url = `https://api.apify.com/v2/acts/${APIFY_ACTOR}/run-sync-get-dataset-items?timeout=${APIFY_TIMEOUT_S}`
-    const res = await fetcher(url, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ videoIds, language, metadata: true }),
-      signal: AbortSignal.timeout((APIFY_TIMEOUT_S + 10) * 1000),
-    })
-    const body = await res.text()
-    if (!res.ok) throw new Error(`apify: HTTP ${res.status}: ${body.slice(0, 200)}`)
-    const items = JSON.parse(body)
-    if (!Array.isArray(items)) throw new Error('apify: unexpected answer (not a list of records)')
-    return items as ActorRecord[]
-  }
+  return (videoIds, language) =>
+    runActor<ActorRecord>(token, APIFY_ACTOR, { videoIds, language, metadata: true }, { timeoutS: APIFY_TIMEOUT_S, fetcher })
 }
 
 type Pending = { video_id: string; channel_id: string; published_at: string; attempts: number; language: string }

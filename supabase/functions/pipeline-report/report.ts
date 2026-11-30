@@ -24,6 +24,15 @@ export type ReportInput = {
   channelErrors: { username: string; last_error: string | null }[] // active channels currently failing
   // youtube_videos still waiting for a transcript now, and the oldest one's upload time (null when none)
   youtubePending?: { count: number; oldest: string | null }
+  // The newest item each source has stored (ISO times, null when none): a run can be ok while nothing new arrives
+  newest?: Newest
+}
+
+export type Newest = {
+  telegram?: string | null // telegram_messages.ts, active channels
+  x?: string | null // x_posts.ts
+  youtube?: string | null // youtube_videos.published_at
+  usQuote?: string | null // us_quotes.market_time: when the newest US price traded
 }
 
 
@@ -32,13 +41,100 @@ const n = (x: number) => x.toLocaleString('en-US')
 const count = (x: number, one: string, many: string) => `${n(x)} ${x === 1 ? one : many}`
 
 const M = (x: number) => (x >= 1e6 ? `${(x / 1e6).toFixed(2)}M` : `${Math.round(x / 1e3)}K`)
+const H = 3600_000
+const ago = (end: Date, iso: string | null | undefined) => (iso ? end.getTime() - Date.parse(iso) : Infinity)
+
+/**
+ * How many runs each job's pg_cron schedule (sql/cron.example.sql, in UTC) starts in the window: the 24 hours to
+ * 09:00 UTC on the report's day. `dow`: that day's weekday (the same in UTC and KST at 09:00 UTC). A job missing
+ * here isn't checked (kis-ingest: its own line counts snapshots; its cron runs every 5 min but the SQL only calls in
+ * session). Update with the schedules.
+ */
+export function expectedRuns(dow: number): Record<string, number> {
+  const weekday = dow >= 1 && dow <= 5
+  const prevWeekday = dow >= 2 && dow <= 6 // yesterday was Mon–Fri
+  return {
+    'krx-ingest': 4, // 0,30 22-23 * * *
+    'market-ingest-bonds': prevWeekday ? 1 : 0, // 30 9 * * 1-5: yesterday 09:30 UTC
+    'market-ingest-global': 144, // 7-57/10 * * * *
+    'market-ingest-live': (prevWeekday ? 96 : 0) + (weekday ? 108 : 0), // 1-59/5 0-16 * * 1-5: yesterday 09–16, today 00–08
+    'market-ingest-us': prevWeekday ? 108 : 0, // 3-58/5 13-21 * * 1-5: yesterday 13–21
+    'pipeline-report': 1, // 0 9 * * *: yesterday's report (ok = it was sent)
+    'telegram-ingest': 288, // */5 * * * *
+    'x-ingest': 288, // 4-59/5 * * * *
+    'youtube-ingest': 288, // 2-57/5 * * * *
+  }
+}
+// Below this share of its scheduled runs succeeding, a job is flagged (⚠️; ❌ below half)
+export const ON_SCHEDULE = 0.9
+// Jobs that run all day: their newest successful run should be at most this old at the end of the window
+const LAST_OK_WITHIN: Record<string, number> = {
+  'telegram-ingest': 0.5 * H,
+  'x-ingest': 0.5 * H,
+  'youtube-ingest': 0.5 * H,
+  'market-ingest-global': 1 * H,
+}
+
+/**
+ * Runs against the schedule: catches a job that stopped being called (cron, deploy, secret), or that fails most of
+ * the time, which the per-source lines can't (one good run makes them ✅). Until 11-30 nothing compared the two.
+ */
+export function scheduleReport(runs: Run[], end: Date, dow: number): string {
+  const problems: string[] = []
+  let worst = 1, okAll = 0, expectedAll = 0
+  for (const [job, expected] of Object.entries(expectedRuns(dow))) {
+    if (!expected) continue
+    const good = runs.filter((r) => r.job === job && r.ok && !r.summary?.gate_only)
+    const share = good.length / expected
+    expectedAll += expected
+    okAll += Math.min(good.length, expected)
+    const why: string[] = []
+    if (share < ON_SCHEDULE) {
+      why.push(`${n(good.length)} of ${n(expected)} ok`)
+      worst = Math.min(worst, share)
+    }
+    const within = LAST_OK_WITHIN[job]
+    const last = good.reduce<string | null>((a, r) => (!a || r.started_at > a ? r.started_at : a), null)
+    if (within && ago(end, last) > within) {
+      why.push(last ? `last ok ${kstTime(new Date(last))}` : 'none ok')
+      worst = Math.min(worst, 0.5)
+    }
+    if (why.length) problems.push(`${job} ${why.join(', ')}`)
+  }
+  if (!problems.length) return `✅ Schedule: ${n(okAll)} of ${n(expectedAll)} scheduled runs ok`
+  return `${worst < 0.5 ? '❌' : '⚠️'} Schedule: ${problems.join('; ')}`
+}
+
+/**
+ * x-ingest over the window: polls, new posts, accounts, and when the newest stored post was written. An ok run with
+ * an empty answer looks like a quiet hour, so a whole day without a new post is flagged (the actor may be broken).
+ */
+export function xReport(runs: Run[], end: Date, newest?: string | null): string {
+  const all = runs.filter((r) => r.job === 'x-ingest')
+  const good = all.filter((r) => r.ok)
+  if (!all.length) return "❌ X: x-ingest didn't run"
+  if (!good.length) return `❌ X: no successful run (${count(all.length, 'failed run', 'failed runs')})`
+  const posts = good.reduce((s, r) => s + (Number(r.summary?.new_posts) || 0), 0)
+  const accounts = Number(good[good.length - 1].summary?.accounts) || 0
+  const quiet = ago(end, newest) > X_QUIET_MS
+  return `${quiet ? '⚠️' : '✅'} X: ${count(good.length, 'poll', 'polls')}, ${count(posts, 'new post', 'new posts')} from ` +
+    `${count(accounts, 'account', 'accounts')}${newest ? `, newest ${kstTime(new Date(newest))}` : ''}` +
+    (quiet ? ` (none in ${X_QUIET_MS / H} h: is the actor returning posts?)` : '')
+}
+// No new item for this long is flagged (each source posts several times a day; X's 5 accounts were quiet on 11-27 for
+// ~6 h, Telegram's 9 channels never more than ~2 h, YouTube's 4 channels upload ~6 videos a day)
+export const X_QUIET_MS = 24 * H
+export const TELEGRAM_QUIET_MS = 6 * H
+export const YOUTUBE_QUIET_MS = 72 * H
+// The newest US price should be from the last session's close (~20:00–21:00 UTC, the report is 12–13 h later)
+export const US_QUOTE_STALE_MS = 16 * H
 
 /**
  * youtube-ingest over the window: polls, new videos, transcripts fetched; videos given up on (no transcript 48 h after
  * upload) or failed; and how many wait for captions now (a live stream's take hours). ✅ normally, ⚠️ with any given
  * up or failed, ❌ when it didn't run or never succeeded (its failures are also in the failed-runs list).
  */
-export function youtubeReport(runs: Run[], pending?: { count: number; oldest: string | null }): string {
+export function youtubeReport(runs: Run[], pending?: { count: number; oldest: string | null }, end?: Date, newest?: string | null): string {
   const all = runs.filter((r) => r.job === 'youtube-ingest')
   const good = all.filter((r) => r.ok)
   if (!all.length) return "❌ YouTube: youtube-ingest didn't run"
@@ -51,7 +147,12 @@ export function youtubeReport(runs: Run[], pending?: { count: number; oldest: st
   const waiting = pending?.count
     ? `, ${n(pending.count)} waiting for captions${pending.oldest ? ` (oldest uploaded ${kstTime(new Date(pending.oldest))})` : ''}`
     : ''
-  const problems = [none ? `${n(none)} without a transcript after 48 h` : '', failed ? `${n(failed)} failed` : ''].filter(Boolean)
+  const quiet = end && newest !== undefined && ago(end, newest) > YOUTUBE_QUIET_MS
+  const problems = [
+    none ? `${n(none)} without a transcript after 48 h` : '',
+    failed ? `${n(failed)} failed` : '',
+    quiet ? `no new video since ${newest ? kstTime(new Date(newest)) : 'ever'}` : '',
+  ].filter(Boolean)
   return `${problems.length ? '⚠️' : '✅'} YouTube: ${count(good.length, 'poll', 'polls')}, ${count(videos, 'new video', 'new videos')}, ` +
     `${count(fetched, 'transcript', 'transcripts')} fetched${waiting}${problems.length ? `; ${problems.join(', ')}` : ''}`
 }
@@ -66,7 +167,7 @@ export function youtubeReport(runs: Run[], pending?: { count: number; oldest: st
  * One ✅ line when every expected job ran with at least one success; otherwise ❌ naming each one that didn't run, or
  * ran without a single success (its failures are also in the failed-runs list). Null when none was expected or ran.
  */
-export function marketReport(runs: Run[], dow: number): string | null {
+export function marketReport(runs: Run[], dow: number, end?: Date, usQuote?: string | null): string | null {
   const prevWeekday = ((dow + 6) % 7) >= 1 && ((dow + 6) % 7) <= 5
   const jobs = [
     { job: 'market-ingest-live', label: 'KR', expected: dow !== 0 },
@@ -92,7 +193,12 @@ export function marketReport(runs: Run[], dow: number): string | null {
     const stocks = typeof last.summary?.stored === 'number' ? `, ${n(last.summary.stored)} stocks` : ''
     parts.push(good.length === 1 ? `${label} ${at}` : `${label} ${count(good.length, 'run', 'runs')}, last ${at}${stocks}`)
   }
-  if (problems.length) return `❌ Markets: ${problems.join('; ')}${parts.length ? ` (ok: ${parts.join('; ')})` : ''}`
+  // Runs can be ok while Yahoo serves the last session again (a US holiday, or a stale feed): the prices' own time
+  const stale = prevWeekday && end && usQuote !== undefined && ago(end, usQuote) > US_QUOTE_STALE_MS
+    ? `US prices are from ${usQuote ? kstTime(new Date(usQuote)) : 'never'} (a US holiday, or stale)`
+    : ''
+  if (problems.length) return `❌ Markets: ${[...problems, stale].filter(Boolean).join('; ')}${parts.length ? ` (ok: ${parts.join('; ')})` : ''}`
+  if (stale) return `⚠️ Markets: ${stale} (${parts.join('; ')})`
   return parts.length ? `✅ Markets: ${parts.join('; ')}` : null
 }
 
@@ -101,7 +207,7 @@ export function marketReport(runs: Run[], dow: number): string | null {
  * the share labeled noise, failed calls, the backlog after the last run, tokens and their cost at Haiku's price.
  * Null when no run gated (no ANTHROPIC_API_KEY): the gate is off.
  */
-export function gateReport(tg: Run[]): string | null {
+export function gateReport(tg: Run[], label = 'Telegram gate'): string | null {
   const gates = tg.map((r) => r.summary?.gate).filter((g) => g && typeof g === 'object')
   if (!gates.length) return null
   const sum = (f: (g: { gated?: number; noise?: number; failed?: number; tokens?: { input?: number; output?: number } }) => number | undefined) =>
@@ -113,7 +219,7 @@ export function gateReport(tg: Run[]): string | null {
   const left = [...gates].reverse().find((g) => typeof g.left === 'number')?.left as number | undefined
   const pct = gated ? Math.round((noise / gated) * 100) : 0
   const icon = broken || (failed && failed >= gated) ? '❌' : failed ? '⚠️' : '✅'
-  return `${icon} Telegram gate: ${count(gated, 'post', 'posts')} gated, ${pct}% noise (${n(noise)})` +
+  return `${icon} ${label}: ${count(gated, 'post', 'posts')} gated, ${pct}% noise (${n(noise)})` +
     `${failed ? `, ${n(failed)} failed calls` : ''}${broken ? `, ${count(broken, 'run', 'runs')} with every call failing` : ''}` +
     `${left ? `, ${n(left)} still ungated` : ''} · ${M(input)} in / ${M(output)} out tokens ≈ $${cost.toFixed(2)}`
 }
@@ -124,7 +230,22 @@ export function reportWindowEnd(now: Date): Date {
   return now < end ? new Date(end.getTime() - 86400_000) : end
 }
 
-export function buildReport({ end, runs, pendingKrxDays, krxLatest, channelErrors, youtubePending }: ReportInput): string {
+// kis-ingest's snapshots on a trading day by 18:00: every 5 min 09:05–15:20 (76), the 15:40 close, the 17:05 run
+export const KIS_SNAPSHOTS = 78
+
+/**
+ * A failed run's kind of error: its first error (a run joins several with "; "), with what differs between runs of
+ * the same failure masked (channel names and ids, numbers). The same YouTube 503 on 4 channels is one kind, not 6.
+ */
+export const errorKind = (e: string | null) =>
+  (e ?? 'unknown error').split('; ')[0]
+    .replace(/t\.me\/s\/[\w-]+/g, 't.me/s/…')
+    .replace(/\bUC[\w-]{22}\b/g, 'UC…') // YouTube channel ids
+    .replace(/^[\w-]+: (?=feed |t\.me|no public preview)/, '…: ') // "<channel>: <its error>"
+    .replace(/\d+/g, '#')
+    .slice(0, 100)
+
+export function buildReport({ end, runs, pendingKrxDays, krxLatest, channelErrors, youtubePending, newest = {} }: ReportInput): string {
   const kstEnd = new Date(end.getTime() + 9 * 3600_000)
   const todayIso = kstEnd.toISOString().slice(0, 10)
   const todayYmd = todayIso.replace(/-/g, '')
@@ -149,8 +270,12 @@ export function buildReport({ end, runs, pendingKrxDays, krxLatest, channelError
       const last = snapshots.reduce((a, b) => (String(b.summary.as_of) > String(a.summary.as_of) ? b : a))
       const at = kstTime(new Date(last.summary.as_of)).slice(6)
       const afterClose = at >= '15:40'
+      const few = snapshots.length < KIS_SNAPSHOTS * ON_SCHEDULE
+      const short = krxLatest && last.summary.rows < krxLatest.row_count * 0.95 // a stock list cut short (log 11-30)
+      const ok = afterClose && !few && !short
       lines.push(
-        `${afterClose ? '✅' : '⚠️'} KIS: ${count(snapshots.length, 'snapshot', 'snapshots')} today, last ${at} (${n(last.summary.rows)} stocks)` +
+        `${ok ? '✅' : '⚠️'} KIS: ${count(snapshots.length, 'snapshot', 'snapshots')} today${few ? ` (of ${KIS_SNAPSHOTS} scheduled)` : ''}, ` +
+          `last ${at} (${n(last.summary.rows)} stocks${short ? `; KRX's latest day has ${n(krxLatest!.row_count)}` : ''})` +
           (afterClose ? '' : ', none after the 15:40 close'),
       )
     }
@@ -179,7 +304,12 @@ export function buildReport({ end, runs, pendingKrxDays, krxLatest, channelError
     lines.push("❌ Telegram: telegram-ingest didn't run")
   } else {
     const posts = polls.reduce((s, r) => s + (Number(r.summary?.new_posts) || 0), 0)
-    lines.push(`✅ Telegram: ${count(polls.length, 'poll', 'polls')}, ${count(posts, 'new post', 'new posts')}`)
+    const quiet = newest.telegram !== undefined && ago(end, newest.telegram) > TELEGRAM_QUIET_MS
+    lines.push(
+      `${quiet ? '⚠️' : '✅'} Telegram: ${count(polls.length, 'poll', 'polls')}, ${count(posts, 'new post', 'new posts')}` +
+        (newest.telegram ? `, newest ${kstTime(new Date(newest.telegram))}` : '') +
+        (quiet ? ` (none in ${TELEGRAM_QUIET_MS / H} h)` : ''),
+    )
   }
   const gateLine = gateReport(tg)
   if (gateLine) lines.push(gateLine)
@@ -191,22 +321,37 @@ export function buildReport({ end, runs, pendingKrxDays, krxLatest, channelError
     )
   }
 
-  lines.push(youtubeReport(runs, youtubePending))
+  lines.push(xReport(runs, end, newest.x))
+  const xGate = gateReport(of('x-ingest'), 'X gate')
+  if (xGate) lines.push(xGate)
 
-  const marketLine = marketReport(runs, dow)
+  lines.push(youtubeReport(runs, youtubePending, end, newest.youtube))
+
+  const marketLine = marketReport(runs, dow, end, newest.usQuote)
   if (marketLine) lines.push(marketLine)
+
+  lines.push(scheduleReport(runs, end, dow))
 
   // Failed runs, per job
   const failed = runs.filter((r) => r.ok === false) // includes runs stopped at the time limit (ops.ts)
   if (!failed.length) {
     lines.push('✅ No failed runs since yesterday 18:00')
   } else {
+    // Each kind of error apart: one permanent failure (a dead channel) can't hide a second, different one
     for (const job of [...new Set(failed.map((r) => r.job))].sort()) {
       const fs = failed.filter((r) => r.job === job)
-      const last = fs[fs.length - 1]
+      const kinds = new Map<string, Run[]>()
+      for (const r of fs) kinds.set(errorKind(r.error), [...(kinds.get(errorKind(r.error)) ?? []), r])
+      const ranked = [...kinds.values()].sort((a, b) => b.length - a.length)
+      const shown = ranked.slice(0, 3).map((rs) => {
+        const last = rs[rs.length - 1]
+        return `${rs.length}× last ${kstTime(new Date(last.started_at))}: ${(last.error ?? 'unknown error').slice(0, 120)}`
+      })
+      const more = ranked.length - shown.length
       lines.push(
-        `❌ ${job}: ${fs.length} failed run${fs.length > 1 ? 's' : ''}, last ${kstTime(new Date(last.started_at))}: ` +
-          (last.error ?? 'unknown error').slice(0, 200),
+        `❌ ${job}: ${count(fs.length, 'failed run', 'failed runs')}` +
+          (ranked.length > 1 ? ` (${n(ranked.length)} kinds)` : '') + `: ${shown.join(' | ')}` +
+          (more ? ` | +${count(more, 'other kind', 'other kinds')}` : ''),
       )
     }
   }

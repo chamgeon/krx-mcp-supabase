@@ -35,7 +35,8 @@ import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import {
   backfillChannel, type BackfillResult, BACKFILL_STALE_MS, channelName, directPage, syncChannel,
 } from '../_shared/telegram.ts'
-import { monitored, sendTelegram } from '../_shared/ops.ts'
+import { monitored, refuse, sendTelegram } from '../_shared/ops.ts'
+import { isDue } from '../_shared/sources.ts'
 import Anthropic from 'npm:@anthropic-ai/sdk@1.5.0'
 import { channelAlerts } from './alerts.ts'
 import { GATE_MAX, gateBatch, type GateSummary, refreshUsSymbols } from './gating.ts'
@@ -52,7 +53,6 @@ const supabase = createClient(
 )
 
 const CHANNEL_PAUSE_MS = 300
-const FAILING_RETRY_MS = 3600_000
 const GATE_STOP_MS = 110_000 // from the run's start: no new gate call after this (a call takes ~6 s)
 
 // Every run is recorded in ingest_runs (../_shared/ops.ts). Channel failures alert only when a channel starts failing or
@@ -65,9 +65,8 @@ const wholeRunFailed = (body: unknown) => {
 
 const ingest = monitored('telegram-ingest', supabase, async (req) => {
   const runStart = Date.now()
-  if (req.headers.get('x-ingest-secret') !== INGEST_SECRET) {
-    return new Response('unauthorized', { status: 401 })
-  }
+  const denied = refuse(req, INGEST_SECRET)
+  if (denied) return denied
 
   const params = new URL(req.url).searchParams
   if (params.has('gate')) {
@@ -85,9 +84,7 @@ const ingest = monitored('telegram-ingest', supabase, async (req) => {
   if (error) return Response.json({ error: error.message }, { status: 500 })
 
   const now = Date.now()
-  const due = (channels ?? []).filter((c) =>
-    only || c.poll_errors < 3 || !c.last_polled_at || now - new Date(c.last_polled_at).getTime() > FAILING_RETRY_MS
-  )
+  const due = (channels ?? []).filter((c) => only || isDue(c, now)) // a failing channel: hourly (_shared/sources.ts)
 
   const { results, not_polled, stopped } = await pollChannels(
     due.map((c) => c.username),
@@ -162,6 +159,7 @@ async function relayPage(params: URLSearchParams): Promise<Response> {
 Deno.serve((req) => {
   const params = new URL(req.url).searchParams
   if (!params.has('page')) return ingest(req)
-  if (req.headers.get('x-ingest-secret') !== INGEST_SECRET) return new Response('unauthorized', { status: 401 })
+  const denied = refuse(req, INGEST_SECRET)
+  if (denied) return denied
   return relayPage(params).catch((e) => Response.json({ error: (e as Error).message }, { status: 502 }))
 })

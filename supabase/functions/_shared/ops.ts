@@ -95,10 +95,22 @@ type MonitorOptions = {
   alertOn?: (body: unknown) => boolean
 }
 
+// pg_cron calls each function with this header (sql/cron.example.sql)
+export const SECRET_HEADER = 'x-ingest-secret'
+export const WRONG_SECRET = `wrong ${SECRET_HEADER}: the caller (pg_cron's command) and the function (INGEST_SECRET) ` +
+  'have different secrets, so every scheduled run is refused'
+
+/** null when the request carries the ingest secret, else the 401 to answer with. */
+export function refuse(req: Request, secret: string | undefined): Response | null {
+  return secret && req.headers.get(SECRET_HEADER) === secret ? null : new Response('unauthorized', { status: 401 })
+}
+
 /**
  * Wraps an ingest function's handler: records the run in ingest_runs (a running row at the start, completed at the
- * end) and alerts on failure; first it marks runs that were stopped before finishing (sweepKilled). A 401 (a request
- * without the ingest secret) isn't a run, and its row is removed. Recording never changes the answer, and a recording
+ * end) and alerts on failure; first it marks runs that were stopped before finishing (sweepKilled). A 401 without the
+ * secret header (the URL is public: anyone's request) isn't a run, and its row is removed; a 401 with a wrong one is
+ * almost surely our own cron after a secret change, so it is a failed run and alerts (until 11-30 it was removed
+ * too, and a secret mismatch would have stopped a job without a word). Recording never changes the answer, and a recording
  * failure is only logged; if the running row couldn't be written, the outcome is inserted at the end instead.
  */
 export function monitored(
@@ -131,12 +143,16 @@ export function monitored(
     } catch (e) {
       res = Response.json({ error: (e as Error).message }, { status: 500 })
     }
+    let recorded = res
     if (res.status === 401) {
-      if (id != null) await supabase.from('ingest_runs').delete().eq('id', id)
-      return res
+      if (!req.headers.has(SECRET_HEADER)) {
+        if (id != null) await supabase.from('ingest_runs').delete().eq('id', id)
+        return res
+      }
+      recorded = Response.json({ error: WRONG_SECRET }, { status: 401 })
     }
     try {
-      await record(supabase, job, id, startedAt, Math.round(performance.now() - t0), res, opts)
+      await record(supabase, job, id, startedAt, Math.round(performance.now() - t0), recorded, opts)
     } catch (e) {
       console.error('ingest_runs: could not record the run:', (e as Error).message)
     }

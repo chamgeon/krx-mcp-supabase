@@ -18,7 +18,7 @@
 import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { kisGet, kisToken } from '../_shared/kis.ts'
-import { monitored } from '../_shared/ops.ts'
+import { monitored, refuse } from '../_shared/ops.ts'
 import { allRows } from '../_shared/rows.ts'
 import { BONDS, chartDate, FX, inIndexHours, INDICES, type Kind, parseChart, parseIndex, type Quote } from './parse.ts'
 import YahooFinance from 'jsr:@gadicc/yahoo-finance2@4.0.5'
@@ -53,9 +53,8 @@ const index = (token: string, code: string) =>
 const jobOf = (req: Request) => `market-ingest-${new URL(req.url).searchParams.get('set') ?? 'live'}`.slice(0, 40)
 
 Deno.serve(monitored(jobOf, supabase, async (req) => {
-  if (req.headers.get('x-ingest-secret') !== INGEST_SECRET) {
-    return new Response('unauthorized', { status: 401 })
-  }
+  const denied = refuse(req, INGEST_SECRET)
+  if (denied) return denied
   const set = new URL(req.url).searchParams.get('set') ?? 'live'
   if (set === 'us' || set === 'global') {
     try {
@@ -120,9 +119,15 @@ Deno.serve(monitored(jobOf, supabase, async (req) => {
 /** US tickers in Telegram / X posts of the last MENTION_DAYS days, kept only if listed in us_symbols. */
 async function mentionedTickers(): Promise<{ mentioned: Set<string>; listed: Set<string> }> {
   const since = new Date(Date.now() - MENTION_DAYS * 86400_000).toISOString()
+  // Paged (1,174 Telegram rows on 11-28) in a unique order: `ts` alone has ties, and a tie across a page boundary can be
+  // read twice or skipped between the two requests (a skipped post could drop a ticker, and the cleanup its quote)
+  const key = { telegram_messages: ['username', 'msg_id'], x_posts: ['id'] }
   const tagged = async (table: 'telegram_messages' | 'x_posts') =>
     allRows<{ us_tickers: string[] }>((a, b) =>
-      supabase.from(table).select('us_tickers').gte('ts', since).neq('us_tickers', '{}').order('ts').range(a, b))
+      key[table].reduce(
+        (q, column) => q.order(column),
+        supabase.from(table).select('us_tickers').gte('ts', since).neq('us_tickers', '{}').order('ts'),
+      ).range(a, b))
   const [tg, x] = await Promise.all([tagged('telegram_messages'), tagged('x_posts')])
   const mentioned = new Set([...tg, ...x].flatMap((r) => r.us_tickers ?? []))
   const listed = new Set<string>()

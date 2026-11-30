@@ -6,6 +6,7 @@
 //
 // Used by telegram-ingest (scheduled polling) and the MCP tools (add a channel, refresh before reading).
 
+import { fetchRetry, NetworkError } from './fetch.ts'
 import { parseHTML } from 'npm:linkedom@0.18.5'
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { readableError } from './errors.ts'
@@ -83,26 +84,15 @@ export class PageNetworkError extends Error {
  * as it is.
  */
 export const directPage: PageSource = async (channel, before) => {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const res = await fetch(previewUrl(channel, before), {
-        headers: { 'User-Agent': UA, 'Accept-Language': 'ko,en;q=0.8' },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
-      })
-      const html = await res.text()
-      return { status: res.status, html: res.ok ? html : '' }
-    } catch (e) {
-      if (attempt >= PAGE_ATTEMPTS) {
-        const err = e as Error
-        throw new PageNetworkError(
-          err.name === 'TimeoutError'
-            ? `t.me/s/${channel}: no answer in ${PAGE_TIMEOUT_MS / 1000} s (${PAGE_ATTEMPTS} attempts)`
-            : err.message,
-        )
-      }
-      await sleep(RETRY_PAUSE_MS)
-    }
+  try {
+    const res = await fetchRetry(previewUrl(channel, before), {
+      headers: { 'User-Agent': UA, 'Accept-Language': 'ko,en;q=0.8' },
+      redirect: 'manual',
+    }, { attempts: PAGE_ATTEMPTS, timeoutMs: PAGE_TIMEOUT_MS, pauseMs: RETRY_PAUSE_MS, label: `t.me/s/${channel}` })
+    const html = await res.text()
+    return { status: res.status, html: res.ok ? html : '' }
+  } catch (e) {
+    throw e instanceof NetworkError ? new PageNetworkError(e.message) : e
   }
 }
 

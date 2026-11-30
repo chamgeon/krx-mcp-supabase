@@ -17,7 +17,7 @@
 import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { krxDayProblems, krxItems, parseKrxRows, type PriceRow, toIsoDate } from './parse.ts'
-import { monitored, type RunContext } from '../_shared/ops.ts'
+import { monitored, refuse, type RunContext } from '../_shared/ops.ts'
 
 const KRX_BASE = 'https://data-dbg.krx.co.kr/svc/apis/sto'
 const MARKETS = [
@@ -120,9 +120,8 @@ async function finalDates(fromIso: string, toIso: string): Promise<Set<string>> 
 
 // Every run is recorded in ingest_runs, and a failure alerts the operator on Telegram (../_shared/ops.ts)
 Deno.serve(monitored('krx-ingest', supabase, async (req, run: RunContext) => {
-  if (req.headers.get('x-ingest-secret') !== INGEST_SECRET) {
-    return new Response('unauthorized', { status: 401 })
-  }
+  const denied = refuse(req, INGEST_SECRET)
+  if (denied) return denied
 
   const url = new URL(req.url)
   const date = url.searchParams.get('date')

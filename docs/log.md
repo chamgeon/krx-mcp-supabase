@@ -198,6 +198,24 @@ What was done and why. Oldest first; new entries go at the bottom.
 - Deployed: `youtube-ingest` and `mcp` 11-27 16:52 KST, `pipeline-report` 11-28 10:30 (checked against the code). Since
   then, YouTube: 211 runs, 1 alert (07:57 UTC, channels already at 2 failures before the deploy), all channels at 0.
 
+## 2026-11-30 — Audit group 1: shared upstream code, the report checks the schedule
+- Audit 11-28: 5 read-only agents (Sonnet, 435K tokens), one per pipeline and one for monitoring. No data lost; the
+  gaps are in what nobody would notice. Findings in `## Open` (groups 2–3).
+- Shared: `_shared/fetch.ts` (`fetchRetry`: timeout per try, network errors and optionally 5xx retried), `apify.ts`
+  (one actor call, 402 = out of credit), `deadline.ts`, `sources.ts` (failing after 3 bad polls in a row, then
+  hourly; Telegram and YouTube had their own copies). New timeouts: YouTube feed 5 s a try (none before), KIS 10 s
+  (none before).
+- Run budgets: youtube-ingest polls no channel after 25 s and starts transcripts only before 30 s; x-ingest does one
+  backfill per run, polls only before 30 s (an actor run takes up to 110 s), gate stops at 125 s.
+- A 401 with a wrong `x-ingest-secret` is a failed run and alerts (no header: still ignored). Before, a secret
+  mismatch would have stopped every job silently.
+- Report: runs vs each job's cron (`expectedRuns`; matched the real counts on 11-27/28/29 exactly), newest ok run for
+  all-day jobs, an X line and X gate, each source's newest item (Telegram 6 h, X 24 h, YouTube 72 h, US prices 16 h),
+  KIS snapshots vs 78 and its stock count vs KRX's, failures grouped by kind. The report is now a run itself
+  (`pipeline-report`, ok = sent), and its cleanups run first. Its first run shows "pipeline-report 0 of 1" once.
+- `market-ingest`'s mentioned-ticker paging orders by a unique key (`ts` had ties across the 1,000-row page).
+- The flaky `refreshUsSymbols` DB test: it assumed the seed was fresh; a day after `supabase start` it wasn't.
+
 ## Open
 - Cold calls (+2.2–3.5 s each, every tool): keep-warm ping vs. moving the project to `us-east-1`. A ping keeps workers
   alive but probably not the DB connection (a 60 s pause already pays ~400–600 ms). Also `screen_stocks`' cold SQL
@@ -205,8 +223,16 @@ What was done and why. Oldest first; new entries go at the bottom.
   and after-idle calls apart (`deno task bench --region us-east-1`, after 15:30).
 - Load benchmark (`bench:load`, not built): latency and errors at 1 → 50 concurrent calls, read-only tools, operator
   key, short runs.
-- 11-30: check the `live_prices` cleanup (no day older than 10 days; on 11-27 the oldest was still 11-19).
+- After the 11-30 18:00 report: the oldest `live_prices` day should be 11-20 (11-19 is kept until then: 10 days).
 - Markets: the 18:30 국고채 value is the day's final one; Yahoo 429s over a full US session (the `us` set first ran on
   Thanksgiving; Monday 11-30). Not collected: BOK base rate (ECOS key), US 2Y (Treasury.gov daily).
-- `market-ingest` and `telegram-ingest` still run their own copy of `allRows` (11-26 deploys); the shared one goes out
-  with their next deploy (no change in behavior).
+- Audit 11-28 (5 agents):
+  - Group 1: built 11-30; deploy all 8 functions (every one imports the changed `_shared`). `x-ingest` also brings
+    gate v6 to X (430 posts still on v5; re-gate them if wanted).
+  - Group 2: a KRX day written partly becomes final, never retried, and shrinks the KIS stock list; kis-ingest keeps
+    a rejected token; Telegram network errors count toward 3-strikes (hourly retry after a >75 min outage); X moves
+    `last_polled_at` past a run capped at 50 posts per account, and an empty actor answer counts as success; KOSPI
+    probe failure drops the FX quote; market cleanup on a shrunken ticker list; bonds stored without a date check.
+  - Group 3: an outside check that the report arrives; `ingest_runs` retention (~110 MB at 90 days) and
+    `cron.job_run_details` cleanup; KRX targets in parallel with holidays skipped and later cron slots; Telegram
+    polls in parallel (60 s deadline at ~35 channels) and a >100-post burst per poll is dropped.

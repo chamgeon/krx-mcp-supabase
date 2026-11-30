@@ -9,6 +9,8 @@
 // Used by x-ingest (scheduled polling) and the MCP tools (add an account). Tables: migrations/20261120000002_x.sql.
 
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.119.0'
+import { runActor } from './apify.ts'
+import { deadline } from './deadline.ts'
 import { readableError } from './errors.ts'
 
 export const X_ACTOR = 'xquik~x-tweet-scraper'
@@ -117,17 +119,7 @@ export function xquikPosts(token: string, fetcher: typeof fetch = fetch): PostSo
       tweetTypes: { excludeRetweets: true },
       ...(sinceTime ? { time: { sinceTime: String(Math.floor(sinceTime.getTime() / 1000)) } } : {}),
     }
-    const res = await fetcher(`https://api.apify.com/v2/acts/${X_ACTOR}/run-sync-get-dataset-items?timeout=${ACTOR_TIMEOUT_S}`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-      signal: AbortSignal.timeout((ACTOR_TIMEOUT_S + 10) * 1000),
-    })
-    const body = await res.text()
-    if (!res.ok) throw new Error(`apify: HTTP ${res.status}: ${body.slice(0, 200)}`)
-    const items = JSON.parse(body)
-    if (!Array.isArray(items)) throw new Error('apify: unexpected answer (not a list of records)')
-    return items as XItem[]
+    return await runActor<XItem>(token, X_ACTOR, input, { timeoutS: ACTOR_TIMEOUT_S, fetcher })
   }
 }
 
@@ -200,26 +192,44 @@ async function saveAuthors(supabase: SupabaseClient, items: XItem[]) {
   }
 }
 
-export type PollSummary = { accounts: number; new_posts: number; backfilled: BackfillResult[]; error?: string }
+export type PollSummary = {
+  accounts: number
+  new_posts: number
+  backfilled: BackfillResult[]
+  deferred?: string // work left for the next run (no time left in this one)
+  error?: string
+}
+
+// An actor run can take ACTOR_TIMEOUT_S + 10 s (110 s), and a run is stopped at 150 s: one backfill per run, and the
+// poll only when it can still finish (log 2026-11-30)
+export const BACKFILLS_PER_RUN = 1
+export const POLL_START_BY_MS = 30_000
 
 /**
- * One poll: accounts never polled get their backfill; the rest share one actor run asking for posts since the
+ * One poll: accounts never polled get their backfill (one per run); the rest share one actor run asking for posts since the
  * oldest of their last polls (minus an overlap). A failed run leaves their poll times as they were (the next run
  * asks from the same point) and is reported as `error`.
  */
-export async function pollAccounts(supabase: SupabaseClient, source: PostSource): Promise<PollSummary> {
+export async function pollAccounts(supabase: SupabaseClient, source: PostSource, runStart = Date.now()): Promise<PollSummary> {
   const { data, error } = await supabase.from('x_accounts').select('username, last_polled_at').eq('active', true)
   if (error) throw new Error(`accounts: ${error.message}`)
   const fresh = (data ?? []).filter((a) => !a.last_polled_at).map((a) => a.username)
   const polled = (data ?? []).filter((a) => a.last_polled_at)
   const sum: PollSummary = { accounts: data?.length ?? 0, new_posts: 0, backfilled: [] }
 
-  for (const u of fresh) {
+  for (const u of fresh.slice(0, BACKFILLS_PER_RUN)) {
     const r = await backfillAccount(supabase, source, u)
     sum.backfilled.push(r)
     sum.new_posts += r.posts
   }
+  const left = fresh.length - sum.backfilled.length
+  if (left) sum.deferred = `${left} backfill${left > 1 ? 's' : ''}`
   if (!polled.length) return sum
+  // Skipped, last_polled_at stays: the next run asks from the same point, so nothing is missed
+  if (deadline(POLL_START_BY_MS, runStart).passed()) {
+    sum.deferred = [sum.deferred, 'poll'].filter(Boolean).join(', ')
+    return sum
+  }
 
   const startedAt = new Date()
   const oldest = Math.min(...polled.map((a) => Date.parse(a.last_polled_at!)))

@@ -3,9 +3,11 @@
 
 import { assert, assertEquals, assertRejects } from 'jsr:@std/assert@1.0.19'
 import {
-  alertingFailures, BACKFILL_VIDEOS, channelDue, clock, FAILING_AFTER, FAILING_RETRY_MS, fetchFeed, FEED_ATTEMPTS, entriesToStore, type FeedEntry, GIVE_UP_AFTER_MS, outcomeOf, parseFeed, resolveChannel, RETRY_MINUTES,
+  alertingFailures, BACKFILL_VIDEOS, clock, fetchFeed, FEED_ATTEMPTS, entriesToStore, type FeedEntry, GIVE_UP_AFTER_MS, outcomeOf, parseFeed, resolveChannel, RETRY_MINUTES,
   type Segment, transcriptMatches, transcriptPart,
 } from './youtube.ts'
+import { NetworkError } from './fetch.ts'
+import { FAILING_AFTER } from './sources.ts'
 
 // Trimmed copy of youtube.com/feeds/videos.xml (only the parts parseFeed reads), with a Short and a broken entry
 const FEED = `<?xml version="1.0" encoding="UTF-8"?>
@@ -92,7 +94,7 @@ Deno.test('fetchFeed: a 5xx or network error is tried again, up to FEED_ATTEMPTS
   assertEquals(s.calls.n, FEED_ATTEMPTS)
 
   s = scripted(['down'])
-  await assertRejects(() => fetchFeed('UCx', s.fetcher, 0), TypeError, 'connection reset')
+  await assertRejects(() => fetchFeed('UCx', s.fetcher, 0), NetworkError, 'connection reset')
   assertEquals(s.calls.n, FEED_ATTEMPTS)
 
   s = scripted([404])
@@ -100,14 +102,7 @@ Deno.test('fetchFeed: a 5xx or network error is tried again, up to FEED_ATTEMPTS
   assertEquals(s.calls.n, 1)
 })
 
-Deno.test('channelDue / alertingFailures: a channel is failing only after FAILING_AFTER bad polls in a row', () => {
-  const now = Date.parse('2026-11-27T07:00:00Z')
-  const ago = (ms: number) => new Date(now - ms).toISOString()
-  assertEquals(channelDue({ poll_errors: FAILING_AFTER - 1, last_polled_at: ago(60_000) }, now), true)
-  assertEquals(channelDue({ poll_errors: FAILING_AFTER, last_polled_at: ago(60_000) }, now), false)
-  assertEquals(channelDue({ poll_errors: FAILING_AFTER, last_polled_at: ago(FAILING_RETRY_MS + 1) }, now), true)
-  assertEquals(channelDue({ poll_errors: 9, last_polled_at: null }, now), true)
-
+Deno.test('alertingFailures: only channels that are now failing (FAILING_AFTER bad polls in a row) alert', () => {
   const r = (channel: string, ok: boolean, errors: number) => ({ channel, ok, new_videos: 0, errors })
   assertEquals(alertingFailures([r('a', true, 0), r('b', false, 1), r('c', false, FAILING_AFTER)]).map((x) => x.channel), ['c'])
 })

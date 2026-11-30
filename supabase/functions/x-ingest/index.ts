@@ -16,7 +16,7 @@
 import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import Anthropic from 'npm:@anthropic-ai/sdk@1.5.0'
-import { monitored } from '../_shared/ops.ts'
+import { monitored, refuse } from '../_shared/ops.ts'
 import { pollAccounts, xquikPosts } from '../_shared/x.ts'
 import { gateBatch, type GateSummary, X_POSTS } from '../telegram-ingest/gating.ts'
 
@@ -31,17 +31,20 @@ const supabase = createClient(
   { auth: { persistSession: false } },
 )
 
+// From the run's start: no new gate call after this, so a slow actor run plus the gate stay inside 150 s
+const GATE_STOP_MS = 125_000
+
 Deno.serve(monitored('x-ingest', supabase, async (req) => {
-  if (req.headers.get('x-ingest-secret') !== INGEST_SECRET) {
-    return new Response('unauthorized', { status: 401 })
-  }
+  const runStart = Date.now()
+  const denied = refuse(req, INGEST_SECRET)
+  if (denied) return denied
   if (!APIFY_API_KEY) return Response.json({ error: 'APIFY_API_KEY is not set' }, { status: 500 })
-  const sum = await pollAccounts(supabase, xquikPosts(APIFY_API_KEY))
+  const sum = await pollAccounts(supabase, xquikPosts(APIFY_API_KEY), runStart)
   // The gate, after the posts are stored. Its own errors don't stop the run; a gate that failed entirely fails it.
   let gate: GateSummary | { error: string } | null = null
   if (anthropic) {
     try {
-      gate = await gateBatch(supabase, anthropic, undefined, X_POSTS)
+      gate = await gateBatch(supabase, anthropic, undefined, X_POSTS, runStart + GATE_STOP_MS)
     } catch (e) {
       gate = { error: `gate: ${(e as Error).message}` }
     }

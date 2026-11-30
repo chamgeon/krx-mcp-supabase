@@ -28,7 +28,7 @@ import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { kisGet, kisToken } from '../_shared/kis.ts'
 import { auctionCodes, kisSnapshotProblems, parseKisRows, type Prev } from './parse.ts'
-import { monitored, type RunContext } from '../_shared/ops.ts'
+import { monitored, refuse, type RunContext } from '../_shared/ops.ts'
 import { pacedPool } from './pool.ts'
 
 const MULTI_MAX = 30 // intstock-multprice: up to 30 stocks per call
@@ -189,9 +189,8 @@ async function snapshot(
 
 // Every run is recorded in ingest_runs, and a failure alerts the operator on Telegram (../_shared/ops.ts)
 Deno.serve(monitored('kis-ingest', supabase, async (req, run) => {
-  if (req.headers.get('x-ingest-secret') !== INGEST_SECRET) {
-    return new Response('unauthorized', { status: 401 })
-  }
+  const denied = refuse(req, INGEST_SECRET)
+  if (denied) return denied
 
   const asOf = new Date().toISOString()
   const today = todayKst()
