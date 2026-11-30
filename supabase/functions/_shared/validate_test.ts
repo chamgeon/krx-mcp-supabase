@@ -3,7 +3,7 @@
 // Run from the repo root: deno task test
 
 import { assert, assertEquals } from 'jsr:@std/assert@1.0.19'
-import { type CheckedRow, rowProblems } from './validate.ts'
+import { type CheckedRow, fullDays, rowProblems } from './validate.ts'
 
 // n plausible rows: codes 100000.., close 1,000, ±1% range, a few no-trade rows like KRX sends them
 function rows(n: number): CheckedRow[] {
@@ -77,4 +77,10 @@ Deno.test('extra numeric fields are checked when asked', () => {
   const r = rows(1000).map((x) => ({ ...x, mktcap: null }))
   assertEquals(rowProblems(r, opts), [])
   assertEquals(rowProblems(r, { ...opts, extraNumeric: ['mktcap'] }), ['mktcap missing in 1000 of 1000 rows'])
+})
+
+Deno.test('fullDays: a day far short of the most stocks around it is not full', () => {
+  const d = (bas_dd: string, row_count: number) => ({ bas_dd, row_count })
+  assertEquals(fullDays([d('11-26', 2772), d('11-27', 1000), d('11-28', 2771), d('11-21', 2765)]).map((x) => x.bas_dd), ['11-26', '11-28', '11-21'])
+  assertEquals(fullDays([]), [])
 })

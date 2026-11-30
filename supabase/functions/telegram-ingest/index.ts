@@ -92,9 +92,20 @@ const ingest = monitored('telegram-ingest', supabase, async (req) => {
   )
 
   // When Telegram is unreachable the run's own alert says so once; per-channel "started failing" would be noise
+  const errorsBefore = new Map(due.map((c) => [c.username, c.poll_errors]))
   if (stopped?.reason !== 'unreachable') {
-    const alert = channelAlerts(new Map(due.map((c) => [c.username, c.poll_errors])), results)
+    const alert = channelAlerts(errorsBefore, results)
     if (alert) await sendTelegram(alert)
+  } else {
+    // ...and an outage isn't the channels' fault: their polls that got no answer in it don't count toward failing
+    // (FAILING_AFTER), or after ~75 min of outage every channel would be polled only hourly once t.me is back (until
+    // 11-30). A channel that alone keeps getting no answer still counts.
+    for (const r of results) {
+      if (r.ok || !r.unreachable) continue
+      const { error } = await supabase.from('telegram_channels').update({ poll_errors: errorsBefore.get(r.channel) ?? 0 })
+        .eq('username', r.channel)
+      if (error) console.error(`telegram_channels: could not restore poll_errors of ${r.channel}:`, error.message)
+    }
   }
 
   // Stalled backfills, for channels whose poll works (a failing channel's backfill would fail the same way)

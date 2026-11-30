@@ -17,11 +17,11 @@
 
 import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
-import { kisGet, kisToken } from '../_shared/kis.ts'
+import { isTokenRejected, kisGet, withKisToken } from '../_shared/kis.ts'
 import { allRows, monitored, refuse } from '../_shared/ops.ts'
 import { BONDS, chartDate, FX, inIndexHours, INDICES, type Kind, parseChart, parseIndex, type Quote } from './parse.ts'
 import YahooFinance from 'jsr:@gadicc/yahoo-finance2@4.0.5'
-import { GLOBAL, marketQuoteOf, MENTION_DAYS, QUOTE_BATCH, toYahoo, trackedTickers, US_INDICES, US_YIELDS, usQuoteOf, type UsQuote } from './us.ts'
+import { cleanupLooksRight, GLOBAL, marketQuoteOf, MENTION_DAYS, QUOTE_BATCH, toYahoo, trackedTickers, US_INDICES, US_YIELDS, usQuoteOf, type UsQuote } from './us.ts'
 
 const INGEST_SECRET = Deno.env.get('INGEST_SECRET')!
 const supabase = createClient(
@@ -65,37 +65,9 @@ Deno.serve(monitored(jobOf, supabase, async (req) => {
   }
   if (set !== 'live' && set !== 'bonds') return Response.json({ error: `unknown set: ${set}` }, { status: 400 })
 
-  const quotes: Quote[] = []
-  const errors: string[] = []
-  const skipped: string[] = []
-  const one = async (symbol: string, fetch: () => Promise<Quote | null>) => {
-    try {
-      const q = await fetch()
-      if (q) quotes.push(q)
-      else errors.push(`${symbol}: no value in KIS's answer`)
-    } catch (e) {
-      errors.push(`${symbol}: ${(e as Error).message}`)
-    }
-  }
-
   try {
-    const token = await kisToken(supabase)
-    const chartQuote = (kind: Kind, div: string, unit: Quote['unit']) => (s: typeof FX[number]) =>
-      one(s.symbol, async () => parseChart(await chart(token, div, s.code), s, kind, unit))
-
-    if (set === 'live') {
-      for (const s of FX) await chartQuote('fx', 'X', 'KRW')(s)
-      if (!inIndexHours(new Date())) {
-        skipped.push('KOSPI/KOSDAQ: outside 09:00–15:40 KST')
-      } else {
-        const day = chartDate(await chart(token, 'N', 'KOSPI'))
-        if (day !== todayIso()) skipped.push(`KOSPI/KOSDAQ: not a trading day (latest is ${day})`)
-        else for (const s of INDICES) await one(s.symbol, async () => parseIndex(await index(token, s.code), s, day))
-      }
-    } else {
-      for (const s of BONDS) await chartQuote('rate', 'I', '%')(s)
-    }
-
+    // A rejected token is replaced once and the whole set fetched again (_shared/kis.ts withKisToken)
+    const { quotes, errors, skipped } = await withKisToken(supabase, (token) => kisSet(set, token))
     if (quotes.length) {
       const fetched_at = new Date().toISOString()
       const { error } = await supabase.from('market_quotes').upsert(quotes.map((q) => ({ ...q, fetched_at })), { onConflict: 'symbol' })
@@ -112,6 +84,64 @@ Deno.serve(monitored(jobOf, supabase, async (req) => {
     return Response.json({ set, error: (e as Error).message }, { status: 500 })
   }
 }))
+
+/**
+ * The KIS sets: `live` (KRW/USD, and KOSPI/KOSDAQ in session on a trading day) or `bonds` (국고채, at 18:30). One
+ * symbol failing doesn't stop the others; a rejected token does (thrown, so withKisToken can replace it).
+ */
+async function kisSet(set: string, token: string) {
+  const quotes: Quote[] = []
+  const errors: string[] = []
+  const skipped: string[] = []
+  const one = async (symbol: string, fetch: () => Promise<Quote | null>) => {
+    try {
+      const q = await fetch()
+      if (q) quotes.push(q)
+      else errors.push(`${symbol}: no value in KIS's answer`)
+    } catch (e) {
+      if (isTokenRejected(e)) throw e
+      errors.push(`${symbol}: ${(e as Error).message}`)
+    }
+  }
+  const chartQuote = (kind: Kind, div: string, unit: Quote['unit']) => (s: typeof FX[number]) =>
+    one(s.symbol, async () => parseChart(await chart(token, div, s.code), s, kind, unit))
+
+  if (set === 'live') {
+    for (const s of FX) await chartQuote('fx', 'X', 'KRW')(s)
+    if (!inIndexHours(new Date())) {
+      skipped.push('KOSPI/KOSDAQ: outside 09:00–15:40 KST')
+    } else {
+      // Is today a trading day? A failed check costs only the indices: the FX quote above is still stored (until
+      // 11-30 it threw, and the run kept nothing)
+      let day: string | null = null
+      try {
+        day = chartDate(await chart(token, 'N', 'KOSPI'))
+      } catch (e) {
+        if (isTokenRejected(e)) throw e
+        errors.push(`KOSPI/KOSDAQ: trading-day check failed: ${(e as Error).message}`)
+      }
+      if (day && day !== todayIso()) skipped.push(`KOSPI/KOSDAQ: not a trading day (latest is ${day})`)
+      else if (day) for (const s of INDICES) await one(s.symbol, async () => parseIndex(await index(token, s.code), s, day!))
+    }
+  } else {
+    for (const s of BONDS) await chartQuote('rate', 'I', '%')(s)
+    // 18:30 should give today's values; an older one isn't stored as fresh. On a holiday (KOSPI didn't trade today:
+    // the live set stored its value date) that's expected; on a trading day KIS hasn't published yet: an error.
+    const today = todayIso()
+    const stale = quotes.filter((q) => q.value_date !== today)
+    if (stale.length) {
+      const { data } = await supabase.from('market_quotes').select('value_date').eq('symbol', 'KOSPI').maybeSingle()
+      const traded = data?.value_date === today
+      for (const q of stale) {
+        quotes.splice(quotes.indexOf(q), 1)
+        const why = `${q.symbol}: latest value is from ${q.value_date}, not today`
+        if (traded) errors.push(why)
+        else skipped.push(why)
+      }
+    }
+  }
+  return { quotes, errors, skipped }
+}
 
 // ---- ?set=us (Yahoo Finance) -------------------------------------------------------------------------------------
 
@@ -178,13 +208,24 @@ async function usSet() {
     const { error } = await supabase.from('us_quotes').upsert(stocks.slice(i, i + 500).map((q) => ({ ...q, fetched_at })), { onConflict: 'ticker' })
     if (error) throw new Error(`us_quotes: ${error.message}`)
   }
-  // Tickers no longer tracked (not mentioned for MENTION_DAYS days) leave the table
+  // Tickers no longer tracked (not mentioned for MENTION_DAYS days) leave the table. A few go each day; a list that
+  // shrank at once (us_symbols half-loaded, a failed mention scan) would delete most quotes in one ok run, so then
+  // nothing is deleted and the run says why (log 2026-11-30).
   let removed = 0
+  let cleanup_skipped: string | undefined
   if (stocks.length) {
     const keep = tracked.map((t) => `"${t.ticker.replace(/"/g, '')}"`).join(',')
-    const { data, error } = await supabase.from('us_quotes').delete().not('ticker', 'in', `(${keep})`).select('ticker')
-    if (error) throw new Error(`us_quotes cleanup: ${error.message}`)
-    removed = data?.length ?? 0
+    const { data: gone, error: gErr } = await supabase.from('us_quotes').select('ticker').not('ticker', 'in', `(${keep})`)
+    if (gErr) throw new Error(`us_quotes cleanup: ${gErr.message}`)
+    const { count: have } = await supabase.from('us_quotes').select('ticker', { count: 'exact', head: true })
+    const n = gone?.length ?? 0
+    if (n && !cleanupLooksRight(n, have ?? 0, mentioned.size, listed.size)) {
+      cleanup_skipped = `would remove ${n} of ${have} quotes (${listed.size} of ${mentioned.size} mentioned tickers listed)`
+    } else if (n) {
+      const { data, error } = await supabase.from('us_quotes').delete().not('ticker', 'in', `(${keep})`).select('ticker')
+      if (error) throw new Error(`us_quotes cleanup: ${error.message}`)
+      removed = data?.length ?? 0
+    }
   }
 
   return {
@@ -194,6 +235,7 @@ async function usSet() {
     stored: stocks.length,
     ...(missing.length ? { missing } : {}),
     ...(removed ? { removed } : {}),
+    ...(cleanup_skipped ? { cleanup_skipped } : {}),
     ...(errors.length ? { error: errors.join('; ') } : {}),
   }
 }

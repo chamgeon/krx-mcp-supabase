@@ -2,7 +2,7 @@
 // Run from the repo root: deno task test
 
 import { assert, assertEquals } from 'jsr:@std/assert@1.0.19'
-import { accountName, authorProfile, toRow, type XItem } from './x.ts'
+import { accountName, authorProfile, cappedAccounts, toRow, type XItem } from './x.ts'
 
 Deno.test('accountName normalizes the ways people paste an account', () => {
   for (const s of ['@CharlieBilello', 'charliebilello', 'x.com/charliebilello', 'https://twitter.com/charliebilello/status/1', 'https://www.x.com/@charliebilello']) {
@@ -75,4 +75,11 @@ Deno.test('authorProfile: id, name, bio, followers, verified; only the fields pr
   })
   assertEquals(authorProfile({ username: 'x', name: 'X' }), { name: 'X' })
   assertEquals(authorProfile({ username: 'x', description: '', verified: false }), { description: null, verified: false })
+})
+
+Deno.test('cappedAccounts: the accounts whose answer reached the cap, counted by author', () => {
+  const by = (u: string, n: number) => Array.from({ length: n }, (_, i) => ({ id: `${u}${i}`, author: { username: u } }))
+  const items = [...by('Busy', 3), ...by('quiet', 1)] // the actor keeps the author's own spelling
+  assertEquals(cappedAccounts(items, ['busy', 'quiet', 'silent'], 3), ['busy'])
+  assertEquals(cappedAccounts(items, ['busy', 'quiet'], 4), [])
 })

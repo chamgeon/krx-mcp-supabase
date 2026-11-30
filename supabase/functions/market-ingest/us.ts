@@ -97,3 +97,14 @@ export function usQuoteOf(q: YQuote | undefined, ticker: string, because: 'menti
     market_time: t.toISOString(), value_date: nyDate.format(t), delay_min: int(q!.exchangeDataDelayedBy), tracked_because: because,
   }
 }
+
+// The cleanup of untracked quotes removes at most this share of them in a run, and only when most mentioned tickers
+// are still found listed in us_symbols (a few drop out each day; more at once means a list went wrong, not the market)
+export const CLEANUP_MAX_SHARE = 0.2
+export const LISTED_MIN_SHARE = 0.9
+
+/** Whether removing `n` of `have` stored quotes is a normal cleanup, given how many mentioned tickers were listed. */
+export function cleanupLooksRight(n: number, have: number, mentioned: number, listed: number): boolean {
+  if (mentioned && listed < mentioned * LISTED_MIN_SHARE) return false
+  return n <= Math.max(10, have * CLEANUP_MAX_SHARE)
+}

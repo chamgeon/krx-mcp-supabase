@@ -117,9 +117,15 @@ export function xReport(runs: Run[], end: Date, newest?: string | null): string 
   const posts = good.reduce((s, r) => s + (Number(r.summary?.new_posts) || 0), 0)
   const accounts = Number(good[good.length - 1].summary?.accounts) || 0
   const quiet = ago(end, newest) > X_QUIET_MS
-  return `${quiet ? '⚠️' : '✅'} X: ${count(good.length, 'poll', 'polls')}, ${count(posts, 'new post', 'new posts')} from ` +
+  // An account whose answer hit the cap may have lost the oldest posts of a long gap (_shared/x.ts POLL_PER_ACCOUNT)
+  const capped = [...new Set(good.flatMap((r) => (Array.isArray(r.summary?.capped) ? r.summary.capped : [])))].sort()
+  const problems = [
+    quiet ? `none in ${X_QUIET_MS / H} h: is the actor returning posts?` : '',
+    capped.length ? `${capped.join(', ')} hit the per-run cap: older posts in the gap may be missing` : '',
+  ].filter(Boolean)
+  return `${problems.length ? '⚠️' : '✅'} X: ${count(good.length, 'poll', 'polls')}, ${count(posts, 'new post', 'new posts')} from ` +
     `${count(accounts, 'account', 'accounts')}${newest ? `, newest ${kstTime(new Date(newest))}` : ''}` +
-    (quiet ? ` (none in ${X_QUIET_MS / H} h: is the actor returning posts?)` : '')
+    (problems.length ? ` (${problems.join('; ')})` : '')
 }
 // No new item for this long is flagged (each source posts several times a day; X's 5 accounts were quiet on 11-27 for
 // ~6 h, Telegram's 9 channels never more than ~2 h, YouTube's 4 channels upload ~6 videos a day)

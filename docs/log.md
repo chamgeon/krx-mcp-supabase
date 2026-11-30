@@ -215,8 +215,29 @@ What was done and why. Oldest first; new entries go at the bottom.
   (`pipeline-report`, ok = sent), and its cleanups run first. Its first run shows "pipeline-report 0 of 1" once.
 - `market-ingest`'s mentioned-ticker paging orders by a unique key (`ts` had ties across the 1,000-row page).
 - The flaky `refreshUsSymbols` DB test: it assumed the seed was fresh; a day after `supabase start` it wasn't.
+- X's per-account cap per run 50 → 100 (~6 days of the busiest account; paid per post returned, so free unless used).
+  Each run records `items` returned and `capped` accounts; the report warns on a capped account (its oldest posts in a
+  long gap may be missing: the answer is newest first and the next poll starts after it). Not done: catching up.
 - `_shared` 14 → 9 modules: `net.ts` (errors, fetch, apify: calling upstreams), `ops.ts` (+ rows, deadline, sources:
   what every run uses). `chunk.ts` stays shared (only Telegram uses it now; X and YouTube may later).
+
+## 2026-11-30 — Audit group 2
+- Deploy check: all 8 functions deployed 14:49–14:50 KST, the same code as commit `1c3c408` (33 files). First 15 min:
+  every finished run ok, no 401s, nothing deferred. Not seen yet: an X post gated with v6.
+- KRX: a day's first load that fails part-way is removed again (`krx-ingest/write.ts`), so it stays provisional and is
+  retried. A day far below its neighbours' stock count (`fullDays`, < 90% of the most) isn't final for the retries,
+  and kis-ingest takes its stock list from the latest full day.
+- KIS token: `withKisToken` replaces a rejected token (by one another function renewed, else a new one) and runs the
+  work once more; kis-ingest and market-ingest use it. Before, a rejected token failed every run until it expired.
+- Telegram: polls with no answer during an outage (`poll_stopped: unreachable`) don't count toward failing. One
+  channel that alone keeps getting no answer still does.
+- X: an empty answer doesn't move `last_polled_at` (`kept_since`): posts a quietly broken actor missed are asked for
+  again. Free while accounts are quiet (paid per post returned).
+- market-ingest: a failed KOSPI trading-day check no longer loses the FX quote; the `us_quotes` cleanup refuses to
+  remove more than 20% (or when < 90% of mentioned tickers are listed: `cleanup_skipped`; real removals were ≤ 12 of
+  ~690); a bond value not dated today isn't stored: skipped on a holiday, an error on a trading day (KOSPI's value
+  date says which).
+- Not done (decided): catching up an X account that hit the per-run cap; it's flagged in the report.
 
 ## Open
 - Cold calls (+2.2–3.5 s each, every tool): keep-warm ping vs. moving the project to `us-east-1`. A ping keeps workers
@@ -229,12 +250,6 @@ What was done and why. Oldest first; new entries go at the bottom.
 - Markets: the 18:30 국고채 value is the day's final one; Yahoo 429s over a full US session (the `us` set first ran on
   Thanksgiving; Monday 11-30). Not collected: BOK base rate (ECOS key), US 2Y (Treasury.gov daily).
 - Audit 11-28 (5 agents):
-  - Group 1: built 11-30; deploy all 8 functions (every one imports the changed `_shared`). `x-ingest` also brings
-    gate v6 to X (430 posts still on v5; re-gate them if wanted).
-  - Group 2: a KRX day written partly becomes final, never retried, and shrinks the KIS stock list; kis-ingest keeps
-    a rejected token; Telegram network errors count toward 3-strikes (hourly retry after a >75 min outage); X moves
-    `last_polled_at` past a run capped at 50 posts per account, and an empty actor answer counts as success; KOSPI
-    probe failure drops the FX quote; market cleanup on a shrunken ticker list; bonds stored without a date check.
   - Group 3: an outside check that the report arrives; `ingest_runs` retention (~110 MB at 90 days) and
     `cron.job_run_details` cleanup; KRX targets in parallel with holidays skipped and later cron slots; Telegram
     polls in parallel (60 s deadline at ~35 channels) and a >100-post burst per poll is dropped.

@@ -4,7 +4,7 @@
 // Run from the repo root: deno task test
 
 import { assertEquals } from 'jsr:@std/assert@1.0.19'
-import { FIXED_ETFS, GLOBAL, marketQuoteOf, toYahoo, trackedTickers, US_INDICES, US_YIELDS, usQuoteOf } from './us.ts'
+import { cleanupLooksRight, FIXED_ETFS, GLOBAL, marketQuoteOf, toYahoo, trackedTickers, US_INDICES, US_YIELDS, usQuoteOf } from './us.ts'
 
 const FILE = new URL('./fixtures/yahoo_quote_20261126_1426.json', import.meta.url)
 const HAVE = (() => {
@@ -74,4 +74,11 @@ Deno.test('market time as Date, epoch seconds or ISO string; no price or time = 
   assertEquals(usQuoteOf({ regularMarketTime: new Date() }, 'X', 'etf'), null)
   assertEquals(usQuoteOf({ regularMarketPrice: 10 }, 'X', 'etf'), null)
   assertEquals(marketQuoteOf(undefined, US_INDICES[0], 'index'), null)
+})
+
+Deno.test('cleanupLooksRight: a few quotes leave each day; most of them at once, or a half-found list, is refused', () => {
+  assertEquals(cleanupLooksRight(12, 687, 675, 675), true) // 11-27: 12 tickers dropped out
+  assertEquals(cleanupLooksRight(8, 20, 20, 20), true) // a small table: up to 10 at a time
+  assertEquals(cleanupLooksRight(600, 687, 675, 675), false) // the mention scan came back short
+  assertEquals(cleanupLooksRight(5, 687, 675, 300), false) // us_symbols half-loaded: most mentions "not listed"
 })

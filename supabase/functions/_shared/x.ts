@@ -14,7 +14,12 @@ import { deadline } from './ops.ts'
 
 export const X_ACTOR = 'xquik~x-tweet-scraper'
 export const BACKFILL_POSTS = 20
-const POLL_PER_ACCOUNT = 50 // more than any account posts in 5 minutes; a cap, not a target
+// A cap, not a target: the actor returns only posts since the last poll (0–3 per account a run), and is paid per post
+// returned. The answer is newest first, so past the cap the oldest posts of a long gap (an outage, an account turned
+// back on) are left out, and the next poll starts after them: they're never fetched. 100 is ~6 days of the busiest
+// account (16 a day, 14 in its busiest hour, 11-30); an account that reaches it is in the summary (`capped`) and the
+// 18:00 report. (50 until 11-30.)
+export const POLL_PER_ACCOUNT = 100
 const POLL_OVERLAP_MS = 10 * 60_000
 const ACTOR_TIMEOUT_S = 100
 
@@ -194,6 +199,9 @@ async function saveAuthors(supabase: SupabaseClient, items: XItem[]) {
 export type PollSummary = {
   accounts: number
   new_posts: number
+  items?: number // records the poll's actor run returned (all accounts)
+  capped?: string[] // accounts whose answer reached POLL_PER_ACCOUNT: their oldest posts in the gap may be missing
+  kept_since?: string // the answer was empty, so the next poll asks from this point again
   backfilled: BackfillResult[]
   deferred?: string // work left for the next run (no time left in this one)
   error?: string
@@ -203,6 +211,16 @@ export type PollSummary = {
 // poll only when it can still finish (log 2026-11-30)
 export const BACKFILLS_PER_RUN = 1
 export const POLL_START_BY_MS = 30_000
+
+/** The handles whose posts in an answer reached `cap` (records counted by author, as the actor caps them). */
+export function cappedAccounts(items: XItem[], handles: string[], cap: number): string[] {
+  const per = new Map<string, number>()
+  for (const it of items) {
+    const u = it.author?.username?.toLowerCase()
+    if (u) per.set(u, (per.get(u) ?? 0) + 1)
+  }
+  return handles.filter((h) => (per.get(h) ?? 0) >= cap)
+}
 
 /**
  * One poll: accounts never polled get their backfill (one per run); the rest share one actor run asking for posts since the
@@ -248,8 +266,16 @@ export async function pollAccounts(supabase: SupabaseClient, source: PostSource,
   await savePosts(supabase, rows)
   await saveAuthors(supabase, items)
   sum.new_posts += rows.filter((r) => !knownIds.has(r.id)).length
+  sum.items = items.length
+  const capped = cappedAccounts(items, handles, POLL_PER_ACCOUNT)
+  if (capped.length) sum.capped = capped
+  // An empty answer doesn't move the point the next poll asks from: if the actor broke quietly (a login, a renamed
+  // field) the posts it missed are asked for again once it works. Free while the accounts are just quiet: nothing is
+  // returned, and posts are paid per item. (Until 11-30 an empty answer moved it on, and such posts were lost.)
   const { error: uErr } = await supabase.from('x_accounts')
-    .update({ last_polled_at: startedAt.toISOString(), last_error: null, poll_errors: 0 }).in('username', handles)
+    .update({ ...(items.length ? { last_polled_at: startedAt.toISOString() } : {}), last_error: null, poll_errors: 0 })
+    .in('username', handles)
   if (uErr) throw new Error(`save poll state: ${uErr.message}`)
+  if (!items.length) sum.kept_since = new Date(oldest).toISOString()
   return sum
 }

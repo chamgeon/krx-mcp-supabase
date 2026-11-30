@@ -224,6 +224,35 @@ Deno.test('trading_days follows inserts and deletes on daily_prices', async () =
   }
 })
 
+import { writeDay } from '../functions/krx-ingest/write.ts'
+import type { PriceRow } from '../functions/krx-ingest/parse.ts'
+
+Deno.test('writeDay: a first load that fails part-way is removed again; a day already loaded keeps its rows', async () => {
+  const day = '2026-11-15' // not in the seed
+  const rows = Array.from({ length: 1500 }, (_, i) =>
+    ({ bas_dd: day, isu_cd: `9${String(i).padStart(5, '0')}`, isu_nm: 'tmp', market: 'KOSPI', close: 1, trdval: 1 }) as unknown as PriceRow)
+  const broken = rows.map((r, i) => (i === 1200 ? { ...r, isu_nm: null } as unknown as PriceRow : r)) // fails the 2nd request
+  const count = async () => (await db.from('trading_days').select('row_count').eq('bas_dd', day)).data?.[0]?.row_count
+  try {
+    // first load, second request fails: the first 1,000 rows are removed, so the day isn't a short final day
+    let msg = ''
+    await writeDay(db, day, broken).catch((e) => (msg = e.message))
+    assertStringIncludes(msg, `upsert ${day} failed after 1000 of 1500 rows`)
+    assertStringIncludes(msg, 'removed them, retried next run')
+    assertEquals(await count(), undefined)
+    // the retry works
+    await writeDay(db, day, rows)
+    assertEquals(await count(), 1500)
+    // a day already loaded: a failure part-way leaves its rows (the written ones are the same numbers again)
+    msg = ''
+    await writeDay(db, day, broken).catch((e) => (msg = e.message))
+    assertStringIncludes(msg, `upsert ${day}: `)
+    assertEquals(await count(), 1500)
+  } finally {
+    await db.from('daily_prices').delete().eq('bas_dd', day)
+  }
+})
+
 // ---- telegram sync against a changed page format ----------------------------------------------------
 // Runs the real syncChannel on the local DB with t.me answered by a fake page (fetch is stubbed for t.me only; the
 // Supabase client still talks to the local stack). Seeded testchannel_a has posts 1 and 2.
@@ -953,7 +982,7 @@ Deno.test('transcriptBatch: transcripts saved; missing ones retried or given up 
 
 // ---- X: backfill and polling (fake actor) ----
 
-import { pollAccounts, type XItem, type XRequest } from '../functions/_shared/x.ts'
+import { pollAccounts, POLL_PER_ACCOUNT, type XItem, type XRequest } from '../functions/_shared/x.ts'
 
 const X_ACC = 'xtestaccount'
 const xItem = (id: number, minutesAgo: number, over: Partial<XItem> = {}): XItem => ({
@@ -1001,6 +1030,7 @@ Deno.test('pollAccounts: a new account is backfilled; later polls ask from the l
     answer = [xItem(1, 60, { likeCount: 99 }), xItem(4, 1)]
     const s2 = await pollAccounts(db, source)
     assertEquals([asked[1].handles, asked[1].sinceTime!.getTime(), s2.new_posts], [[X_ACC], polledAt - 10 * 60_000, 1])
+    assertEquals([asked[1].perAccount, typeof s2.items, s2.capped], [POLL_PER_ACCOUNT, 'number', undefined]) // well under the cap
     const posts = await xPosts()
     assertEquals(posts.map((p) => p.text), ['post 4', 'post 1'])
     assertEquals(posts[1].likes, 99)
@@ -1012,6 +1042,12 @@ Deno.test('pollAccounts: a new account is backfilled; later polls ask from the l
     const after = await xAccount()
     assertEquals([after.poll_errors, after.last_error], [1, 'apify: HTTP 402: not enough credit'])
     assertEquals(after.last_polled_at, acc.last_polled_at) // moving it would skip the posts since the last success
+
+    // an empty answer (quiet accounts, or an actor that broke quietly): ok, but the next poll asks from the same point
+    const s4 = await pollAccounts(db, () => Promise.resolve([]))
+    const quiet = await xAccount()
+    assertEquals([s4.error, s4.new_posts, s4.items, quiet.poll_errors, quiet.last_error], [undefined, 0, 0, 0, null])
+    assertEquals([quiet.last_polled_at, s4.kept_since], [acc.last_polled_at, new Date(Date.parse(acc.last_polled_at)).toISOString()])
   })
 })
 
@@ -1059,4 +1095,50 @@ Deno.test('X gate: posts are read with the post they quote, labeled and tagged; 
       await db.from('telegram_events').delete().eq('id', 'x-test-event')
     }
   })
+})
+
+// ---- KIS: a rejected token is replaced (fake work and a fake issuer; nothing calls KIS) ----
+
+import { forgetKisToken, KisError, withKisToken } from '../functions/_shared/kis.ts'
+
+Deno.test('withKisToken: a rejected token is replaced, by a newer stored one or a new one, and the work runs once more', async () => {
+  const { data: before } = await db.from('kis_token').select('*').eq('id', 1).maybeSingle()
+  const expires_at = new Date(Date.now() + 86400_000).toISOString()
+  const store = (access_token: string) => db.from('kis_token').upsert({ id: 1, access_token, expires_at })
+  const rejected = () => new KisError('KIS FHKST01010400: HTTP 500 EGW00123 기간이 만료된 token 입니다', 500, 'EGW00123')
+  try {
+    // KIS rejects the stored token: a new one is issued and the work runs again with it
+    forgetKisToken()
+    await store('old')
+    let used: string[] = []
+    let issued = 0
+    const issue = () => (issued++, Promise.resolve('fresh'))
+    const work = (t: string) => (used.push(t), t === 'old' ? Promise.reject(rejected()) : Promise.resolve('done'))
+    assertEquals([await withKisToken(db, work, issue), used, issued], ['done', ['old', 'fresh'], 1])
+
+    // another function renewed it meanwhile: its token is used, none issued
+    forgetKisToken()
+    await store('old')
+    used = []
+    issued = 0
+    const renewedMeanwhile = async (t: string) => {
+      used.push(t)
+      if (t !== 'old') return 'done'
+      await store('renewed')
+      throw rejected()
+    }
+    assertEquals([await withKisToken(db, renewedMeanwhile, issue), used, issued], ['done', ['old', 'renewed'], 0])
+
+    // any other error is the caller's: no retry, no new token
+    forgetKisToken()
+    used = []
+    const failing = (t: string) => (used.push(t), Promise.reject(new KisError('KIS x: HTTP 500 EGW00201', 500, 'EGW00201')))
+    let msg = ''
+    await withKisToken(db, failing, issue).catch((e) => (msg = e.message))
+    assertEquals([msg, used.length, issued], ['KIS x: HTTP 500 EGW00201', 1, 0])
+  } finally {
+    forgetKisToken()
+    if (before) await db.from('kis_token').upsert(before)
+    else await db.from('kis_token').delete().eq('id', 1)
+  }
 })

@@ -44,7 +44,11 @@ export function forgetKisToken() {
 export async function kisToken(supabase: SupabaseClient, stored?: Promise<StoredToken | null>): Promise<string> {
   const s = await (stored ?? storedKisToken(supabase))
   if (isUsable(s)) return s.access_token
+  return await issueKisToken(supabase)
+}
 
+/** A new token from KIS (it allows about one a minute), saved for every function. */
+export async function issueKisToken(supabase: SupabaseClient): Promise<string> {
   const res = await fetch(`${KIS_BASE}/oauth2/tokenP`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -71,6 +75,29 @@ export class KisError extends Error {
 // KIS answers a bad token with EGW00121 (invalid) or EGW00123 (expired), or a plain 401
 export function isTokenRejected(e: unknown): boolean {
   return e instanceof KisError && (e.status === 401 || e.code === 'EGW00121' || e.code === 'EGW00123')
+}
+
+/**
+ * Runs `work` with a usable token. If KIS rejects it (revoked, or replaced early by another key use), the token is
+ * replaced, by the stored one if another function already renewed it, else by a new one, and `work` runs once more.
+ * For the scheduled jobs (kis-ingest, market-ingest): until 11-30 they kept a rejected token until it expired, so up to
+ * a day of failed runs. (mcp only re-reads the stored one: issuing per user call would hit KIS's limit.)
+ */
+export async function withKisToken<T>(
+  supabase: SupabaseClient,
+  work: (token: string) => Promise<T>,
+  issue: (supabase: SupabaseClient) => Promise<string> = issueKisToken,
+): Promise<T> {
+  const token = await kisToken(supabase)
+  try {
+    return await work(token)
+  } catch (e) {
+    if (!isTokenRejected(e)) throw e
+    forgetKisToken()
+    const stored = await storedKisToken(supabase)
+    const next = stored && stored.access_token !== token ? stored.access_token : await issue(supabase)
+    return await work(next)
+  }
 }
 
 export type KisGetOptions = {

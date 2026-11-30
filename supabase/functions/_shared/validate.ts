@@ -73,3 +73,16 @@ export function rowProblems(rows: CheckedRow[], opts: { minRows: number; extraNu
 
 // One row's numbers, short enough for an alert: 005930 o206500 h208000 l197600 c199000
 const sample = (r: CheckedRow) => `${r.isu_cd} o${r.open} h${r.high} l${r.low} c${r.close}`
+
+// ---- Full days ------------------------------------------------------------------------------------------------------
+//
+// A day counts as complete when it has close to the most stocks of the days around it (KRX lists ~2,770; a few join
+// or leave a week). A day well short of that was written in part (krx-ingest writes 1,000 rows a request), and is
+// neither final for KRX's retries nor a stock list for KIS's snapshots. Until 11-30 any stored day was both.
+export const FULL_DAY_SHARE = 0.9
+
+/** The days among `days` whose row_count is at least FULL_DAY_SHARE of the largest one. */
+export function fullDays<T extends { bas_dd: string; row_count: number }>(days: T[]): T[] {
+  const most = Math.max(0, ...days.map((d) => d.row_count))
+  return days.filter((d) => d.row_count >= most * FULL_DAY_SHARE)
+}

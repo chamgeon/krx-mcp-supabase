@@ -26,9 +26,10 @@
 
 import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
-import { kisGet, kisToken } from '../_shared/kis.ts'
+import { kisGet, withKisToken } from '../_shared/kis.ts'
 import { auctionCodes, kisSnapshotProblems, parseKisRows, type Prev } from './parse.ts'
 import { monitored, refuse, type RunContext } from '../_shared/ops.ts'
+import { fullDays } from '../_shared/validate.ts'
 import { pacedPool } from './pool.ts'
 
 const MULTI_MAX = 30 // intstock-multprice: up to 30 stocks per call
@@ -91,15 +92,17 @@ async function latestTradingDay(token: string): Promise<string> {
   return body.output?.[0]?.stck_bsop_date ?? ''
 }
 
+// The latest earlier day with a complete stock list: a day written in part (far fewer stocks than the days around it)
+// is skipped, or today's snapshot would cover only its stocks and pass the size check against that same short list
 async function previousDay(beforeIso: string): Promise<string | null> {
   const { data, error } = await supabase
     .from('available_dates')
-    .select('bas_dd')
+    .select('bas_dd, row_count')
     .lt('bas_dd', beforeIso)
     .order('bas_dd', { ascending: false })
-    .limit(1)
+    .limit(10)
   if (error) throw new Error(error.message)
-  return data?.[0]?.bas_dd ?? null
+  return fullDays(data ?? [])[0]?.bas_dd ?? null
 }
 
 async function stocksOf(dayIso: string): Promise<Prev[]> {
@@ -198,9 +201,11 @@ Deno.serve(monitored('kis-ingest', supabase, async (req, run) => {
   const t: Timings = { phase: 'start', ran_in: HERE_REGION, kis_calls: 0, kis_ms: 0, kis_slowest_ms: 0, rate_limited: 0, rate_limit_wait_ms: 0, network_retries: 0 }
   try {
     t.phase = 'token'
-    const token = await timed(t, 'token_ms', kisToken(supabase))
-    t.phase = 'latest_day'
-    const latest = await timed(t, 'latest_day_ms', latestTradingDay(token))
+    // The day lookup is the run's first KIS call: a rejected token shows there, and is replaced once (_shared/kis.ts)
+    const { token, latest } = await timed(t, 'token_ms', withKisToken(supabase, async (token) => {
+      t.phase = 'latest_day'
+      return { token, latest: await timed(t, 'latest_day_ms', latestTradingDay(token)) }
+    }))
     if (latest !== today) {
       return Response.json({ date: today, skipped: `not a trading day (latest is ${latest})` })
     }

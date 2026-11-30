@@ -18,6 +18,8 @@ import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { krxDayProblems, krxItems, parseKrxRows, type PriceRow, toIsoDate } from './parse.ts'
 import { monitored, refuse, type RunContext } from '../_shared/ops.ts'
+import { fullDays } from '../_shared/validate.ts'
+import { writeDay } from './write.ts'
 
 const KRX_BASE = 'https://data-dbg.krx.co.kr/svc/apis/sto'
 const MARKETS = [
@@ -82,14 +84,10 @@ async function ingestDay(basDd: string, t: DayTimings): Promise<number> {
   if (problems.length) throw new Error(`refused ${basDd}: ${problems.join('; ')}`)
   const rows = [...kospi, ...kosdaq]
   // Empty = holiday, or KRX hasn't published that day yet
+  if (!rows.length) return 0
   const t0 = performance.now()
-  for (let i = 0; i < rows.length; i += 1000) {
-    const { error } = await supabase
-      .from('daily_prices')
-      .upsert(rows.slice(i, i + 1000), { onConflict: 'bas_dd,isu_cd' })
-    if (error) throw new Error(`upsert ${basDd}: ${error.message}`)
-  }
-  if (rows.length) t.upsert_ms = since(t0)
+  await writeDay(supabase, toIsoDate(basDd), rows)
+  t.upsert_ms = since(t0)
   return rows.length
 }
 
@@ -106,16 +104,18 @@ async function previousDayCount(dayIso: string): Promise<number | null> {
   return data?.[0]?.row_count ?? null
 }
 
-// Days whose rows all come from KRX
+// Days whose rows all come from KRX, and are complete: a day far short of its neighbours' stock count was written in
+// part, and is fetched again (fullDays, _shared/validate.ts). The baseline looks a week further back than the window.
 async function finalDates(fromIso: string, toIso: string): Promise<Set<string>> {
+  const baseline = new Date(Date.parse(fromIso) - 7 * 86400000).toISOString().slice(0, 10)
   const { data, error } = await supabase
     .from('available_dates')
-    .select('bas_dd')
+    .select('bas_dd, row_count')
     .eq('final', true)
-    .gte('bas_dd', fromIso)
+    .gte('bas_dd', baseline)
     .lte('bas_dd', toIso)
   if (error) throw new Error(error.message)
-  return new Set((data ?? []).map((d) => String(d.bas_dd).replace(/-/g, '')))
+  return new Set(fullDays(data ?? []).filter((d) => d.bas_dd >= fromIso).map((d) => String(d.bas_dd).replace(/-/g, '')))
 }
 
 // Every run is recorded in ingest_runs, and a failure alerts the operator on Telegram (../_shared/ops.ts)
