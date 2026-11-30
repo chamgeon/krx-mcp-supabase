@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MCP server: a tool call from gateway to response</title>
+<!-- Source of docs/network.pdf. Render:
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --no-pdf-header-footer \
+    --print-to-pdf=docs/network.pdf docs/network.html -->
+<style>
+  @page { size: A4; margin: 16mm 15mm 16mm 15mm; }
+  :root {
+    --ink: #1f2328; --muted: #5b636e; --line: #d0d7de; --soft: #f4f6f8;
+    --ours: #2563eb; --ours-bg: #eaf1fe; --sb: #6b7280; --sb-bg: #f3f4f6; --db: #15803d; --db-bg: #e9f7ee;
+    --us: #e8f0fb; --in: #fdf1e4; --gap: #b42318; --gap-bg: #fdecea;
+  }
+  * { box-sizing: border-box; }
+  body { font: 10.2pt/1.45 -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif; color: var(--ink); margin: 0; }
+  h1 { font-size: 20pt; margin: 0 0 4px; letter-spacing: -0.01em; }
+  h2 { font-size: 13pt; margin: 22px 0 6px; break-after: avoid; }
+  p { margin: 6px 0; }
+  .sub { color: var(--muted); margin-bottom: 14px; }
+  code { font: 8.8pt/1.3 "SF Mono", Menlo, monospace; background: var(--soft); padding: 0 3px; border-radius: 3px; }
+  figure { margin: 10px 0 4px; break-inside: avoid; }
+  figcaption { color: var(--muted); font-size: 8.6pt; margin-top: 4px; }
+  svg { width: 100%; height: auto; display: block; }
+  svg text { font-family: -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif; }
+  table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 8.9pt; break-inside: auto; }
+  th { text-align: left; border-bottom: 1.5px solid var(--ink); padding: 4px 6px; font-weight: 600; }
+  td { border-bottom: 1px solid var(--line); padding: 4px 6px; vertical-align: top; }
+  tr { break-inside: avoid; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tag { display: inline-block; font-size: 7.8pt; font-weight: 600; padding: 0 5px; border-radius: 8px; white-space: nowrap; }
+  .ok { background: var(--db-bg); color: var(--db); }
+  .join { background: var(--ours-bg); color: var(--ours); }
+  .none { background: var(--gap-bg); color: var(--gap); }
+  .badge { display: inline-block; width: 15px; height: 15px; line-height: 15px; border-radius: 50%; background: var(--ink); color: #fff;
+           font-size: 7.6pt; font-weight: 700; text-align: center; }
+  .note { background: var(--soft); border-left: 3px solid var(--sb); padding: 6px 10px; margin: 10px 0; font-size: 9pt; }
+  .page-break { break-before: page; }
+  table.stages { font-size: 8.3pt; }
+  table.stages td { padding: 3px 6px; }
+</style>
+</head>
+<body>
+
+<h1>MCP server: a tool call from gateway to response</h1>
+<div class="sub">krx-mcp-supabase · 2026-11-30 · replaces the 2026-11-17 version. Every stage a <code>tools/call</code> from Claude
+goes through, and which recorded number shows it. Numbers are only those measured from production logs for this
+document (window below); anything not measured is marked, not estimated.</div>
+
+<h2>1. The pieces</h2>
+<p>The database is in Mumbai (<code>ap-south-1</code>). Supabase runs a function near whoever calls it, which for Claude is
+<code>us-east-1</code>. One function, <code>mcp</code>, runs as separate workers in both regions: the <b>landing worker</b>
+answers the handshake and forwards tool calls; the <b>Mumbai worker</b> runs the tool. Numbered circles are the stages of
+section 2.</p>
+
+<figure>
+<svg viewBox="0 0 820 300" role="img" aria-label="Request path across two regions">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1f2328"/></marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/></marker>
+  </defs>
+  <!-- regions -->
+  <rect x="4" y="4" width="340" height="290" rx="12" fill="#e8f0fb" stroke="#9db8e6"/>
+  <text x="18" y="24" font-size="12" font-weight="700" fill="#3b5f9c">us-east-1 · near Claude</text>
+  <rect x="476" y="4" width="340" height="290" rx="12" fill="#fdf1e4" stroke="#e8b27a"/>
+  <text x="490" y="24" font-size="12" font-weight="700" fill="#b3661a">ap-south-1 · Mumbai</text>
+
+  <!-- us-east-1 column -->
+  <rect x="64" y="40" width="220" height="46" rx="6" fill="#fff" stroke="#1f2328" stroke-width="1.4"/>
+  <text x="174" y="59" font-size="11.5" font-weight="700" text-anchor="middle">Claude's servers</text>
+  <text x="174" y="75" font-size="9.5" text-anchor="middle" fill="#5b636e">MCP client (your connector)</text>
+
+  <rect x="64" y="122" width="220" height="46" rx="6" fill="#f3f4f6" stroke="#6b7280"/>
+  <text x="174" y="141" font-size="11.5" font-weight="700" text-anchor="middle" fill="#4b5563">Supabase gateway</text>
+  <text x="174" y="157" font-size="9.5" text-anchor="middle" fill="#5b636e">Cloudflare + Envoy · logs every request</text>
+
+  <rect x="64" y="204" width="220" height="62" rx="6" fill="#eaf1fe" stroke="#2563eb" stroke-width="1.4"/>
+  <text x="174" y="223" font-size="11.5" font-weight="700" text-anchor="middle" fill="#2563eb">mcp: landing worker</text>
+  <text x="174" y="239" font-size="9.5" text-anchor="middle" fill="#1f2328">answers initialize, ping, tools/list</text>
+  <text x="174" y="253" font-size="9.5" text-anchor="middle" fill="#1f2328">forwards everything else · no DB</text>
+
+  <line x1="160" y1="86" x2="160" y2="120" stroke="#1f2328" stroke-width="1.3" marker-end="url(#a)"/>
+  <line x1="188" y1="120" x2="188" y2="88" stroke="#1f2328" stroke-width="1.3" marker-end="url(#a)"/>
+  <line x1="160" y1="168" x2="160" y2="202" stroke="#1f2328" stroke-width="1.3" marker-end="url(#a)"/>
+  <line x1="188" y1="202" x2="188" y2="170" stroke="#1f2328" stroke-width="1.3" marker-end="url(#a)"/>
+
+  <!-- Mumbai column -->
+  <rect x="536" y="40" width="220" height="46" rx="6" fill="#f3f4f6" stroke="#6b7280"/>
+  <text x="646" y="59" font-size="11.5" font-weight="700" text-anchor="middle" fill="#4b5563">Supabase gateway</text>
+  <text x="646" y="75" font-size="9.5" text-anchor="middle" fill="#5b636e">Envoy · logs every request</text>
+
+  <rect x="536" y="122" width="220" height="62" rx="6" fill="#eaf1fe" stroke="#2563eb" stroke-width="1.4"/>
+  <text x="646" y="141" font-size="11.5" font-weight="700" text-anchor="middle" fill="#2563eb">mcp: Mumbai worker</text>
+  <text x="646" y="157" font-size="9.5" text-anchor="middle" fill="#1f2328">checks the token, runs the tool</text>
+  <text x="646" y="171" font-size="9.5" text-anchor="middle" fill="#1f2328">writes tool_calls after replying</text>
+
+  <rect x="536" y="220" width="220" height="46" rx="6" fill="#e9f7ee" stroke="#15803d" stroke-width="1.4"/>
+  <text x="646" y="239" font-size="11.5" font-weight="700" text-anchor="middle" fill="#15803d">database API + Postgres</text>
+  <text x="646" y="255" font-size="9.5" text-anchor="middle" fill="#5b636e">PostgREST over HTTP</text>
+
+  <line x1="632" y1="86" x2="632" y2="120" stroke="#1f2328" stroke-width="1.3" marker-end="url(#a)"/>
+  <line x1="660" y1="120" x2="660" y2="88" stroke="#1f2328" stroke-width="1.3" marker-end="url(#a)"/>
+  <line x1="632" y1="184" x2="632" y2="218" stroke="#15803d" stroke-width="1.3" marker-end="url(#a)"/>
+  <line x1="660" y1="218" x2="660" y2="186" stroke="#15803d" stroke-width="1.3" marker-end="url(#a)"/>
+
+  <!-- forward across -->
+  <path d="M284,226 L410,226 L410,58 L534,58" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#ab)"/>
+  <path d="M534,70 L422,70 L422,240 L286,240" fill="none" stroke="#2563eb" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#ab)"/>
+  <text x="416" y="262" font-size="10" font-weight="700" text-anchor="middle" fill="#2563eb">forward</text>
+  <text x="416" y="275" font-size="9" text-anchor="middle" fill="#5b636e">x-region: ap-south-1</text>
+  <text x="416" y="287" font-size="9" text-anchor="middle" fill="#5b636e">route inside Supabase</text>
+
+  <!-- stage badges -->
+  <g font-size="9" font-weight="700" fill="#fff" text-anchor="middle">
+    <circle cx="146" cy="103" r="9" fill="#1f2328"/><text x="146" y="106.5">1</text>
+    <circle cx="146" cy="185" r="9" fill="#1f2328"/><text x="146" y="188.5">2</text>
+    <circle cx="48" cy="221" r="9" fill="#1f2328"/><text x="48" y="224.5">3</text>
+    <circle cx="48" cy="245" r="9" fill="#1f2328"/><text x="48" y="248.5">4</text>
+    <circle cx="396" cy="200" r="9" fill="#1f2328"/><text x="396" y="203.5">5</text>
+    <circle cx="618" cy="103" r="9" fill="#1f2328"/><text x="618" y="106.5">6</text>
+    <circle cx="772" cy="137" r="9" fill="#1f2328"/><text x="772" y="140.5">7</text>
+    <circle cx="772" cy="161" r="9" fill="#1f2328"/><text x="772" y="164.5">8</text>
+    <circle cx="618" cy="201" r="9" fill="#1f2328"/><text x="618" y="204.5">9</text>
+    <circle cx="436" cy="222" r="9" fill="#1f2328"/><text x="436" y="225.5">10</text>
+    <circle cx="202" cy="103" r="9" fill="#1f2328"/><text x="202" y="106.5">11</text>
+  </g>
+</svg>
+<figcaption>Figure 1. Blue is our code (one function, two workers), grey is Supabase, green is the database. Solid blue: the
+forwarded request; dashed: the answer coming back the same way.</figcaption>
+</figure>
+
+<table>
+  <tr><th style="width:24%">Term</th><th>Meaning</th></tr>
+  <tr><td>worker</td><td>One running copy of <code>mcp</code>: a Deno isolate Supabase starts on demand and retires later. Its id is
+    <code>execution_id</code> in the logs and <code>SB_EXECUTION_ID</code> inside the worker.</td></tr>
+  <tr><td>request id</td><td>The gateway's id for one HTTP request: <code>request_id</code> in the logs, header
+    <code>sb-request-id</code> on the request the worker receives and on the response. A forwarded call has two: one for
+    the landing request, one for the forwarded request.</td></tr>
+  <tr><td>cold</td><td>The request that made a worker start: the gateway logs a <code>booted</code> event with that request's id.
+    Every other request is warm. (Confirmed: 1,228 of 1,229 boot events match a request in the gateway log.)</td></tr>
+  <tr><td>pre-boot</td><td>Whatever Supabase does between receiving a request and our code starting to load (placing and
+    starting the isolate). No log records it on its own.</td></tr>
+</table>
+
+<h2 class="page-break">2. One tool call, stage by stage</h2>
+<p>A cold forwarded <code>tools/call</code>, in order. Stages 2–3 happen only when the landing worker is new, 6–7 only when the
+Mumbai worker is new. The bars below show which stages each recorded number covers. Widths are not to scale.</p>
+
+<figure>
+<svg viewBox="0 0 820 400" role="img" aria-label="Stages and the measurements that cover them">
+  <!-- stage header -->
+  <g font-size="8.6" text-anchor="middle">
+    <!-- columns: x0=150, w=60 -->
+    <rect x="150" y="10" width="60" height="70" fill="#f3f4f6" stroke="#fff"/>
+    <rect x="210" y="10" width="60" height="70" fill="#eaf1fe" stroke="#fff"/>
+    <rect x="270" y="10" width="60" height="70" fill="#eaf1fe" stroke="#fff"/>
+    <rect x="330" y="10" width="60" height="70" fill="#eaf1fe" stroke="#fff"/>
+    <rect x="390" y="10" width="60" height="70" fill="#f3f4f6" stroke="#fff"/>
+    <rect x="450" y="10" width="60" height="70" fill="#fdf1e4" stroke="#fff"/>
+    <rect x="510" y="10" width="60" height="70" fill="#fdf1e4" stroke="#fff"/>
+    <rect x="570" y="10" width="60" height="70" fill="#fdf1e4" stroke="#fff"/>
+    <rect x="630" y="10" width="60" height="70" fill="#fdf1e4" stroke="#fff"/>
+    <rect x="690" y="10" width="60" height="70" fill="#f3f4f6" stroke="#fff"/>
+    <rect x="750" y="10" width="60" height="70" fill="#f3f4f6" stroke="#fff"/>
+    <g font-weight="700" fill="#1f2328">
+      <text x="180" y="27">1</text><text x="240" y="27">2</text><text x="300" y="27">3</text><text x="360" y="27">4</text>
+      <text x="420" y="27">5</text><text x="480" y="27">6</text><text x="540" y="27">7</text><text x="600" y="27">8</text>
+      <text x="660" y="27">9</text><text x="720" y="27">10</text><text x="780" y="27">11</text>
+    </g>
+    <g fill="#1f2328">
+      <text x="180" y="42">Claude →</text><text x="180" y="54">gateway</text>
+      <text x="240" y="42">landing</text><text x="240" y="54">pre-boot</text><text x="240" y="70" fill="#5b636e">cold only</text>
+      <text x="300" y="42">landing</text><text x="300" y="54">boot</text><text x="300" y="70" fill="#5b636e">cold only</text>
+      <text x="360" y="42">decide,</text><text x="360" y="54">stamp</text><text x="360" y="66" font-family="Menlo, monospace" font-size="7.6">landed_at</text>
+      <text x="420" y="42">cross to</text><text x="420" y="54">Mumbai</text><text x="420" y="66">gateway</text>
+      <text x="480" y="42">Mumbai</text><text x="480" y="54">pre-boot</text><text x="480" y="70" fill="#5b636e">cold only</text>
+      <text x="540" y="42">Mumbai</text><text x="540" y="54">boot</text><text x="540" y="70" fill="#5b636e">cold only</text>
+      <text x="600" y="42">token check,</text><text x="600" y="54">MCP parse</text>
+      <text x="660" y="42">tool</text><text x="660" y="54">handler</text><text x="660" y="66">(queries)</text>
+      <text x="720" y="42">answer</text><text x="720" y="54">back to</text><text x="720" y="66">us-east-1</text>
+      <text x="780" y="42">answer</text><text x="780" y="54">to Claude</text>
+    </g>
+  </g>
+  <line x1="150" y1="84" x2="810" y2="84" stroke="#1f2328" stroke-width="1"/>
+
+  <!-- rows: label at x=0..145, bars -->
+  <g font-size="9.4">
+    <!-- client total -->
+    <text x="0" y="110" font-weight="700">client total</text>
+    <text x="0" y="122" fill="#5b636e" font-size="8.4">scripts/bench (client)</text>
+    <rect x="152" y="100" width="656" height="16" rx="3" fill="#9ca3af"/>
+    <text x="480" y="112" font-size="8.6" fill="#fff" text-anchor="middle">what a caller waits for (minus Claude itself): not visible server-side</text>
+
+    <!-- landing upstream -->
+    <text x="0" y="146" font-weight="700">landing upstream</text>
+    <text x="0" y="158" fill="#5b636e" font-size="8.4">gateway log, us-east-1</text>
+    <rect x="212" y="136" width="536" height="16" rx="3" fill="#6b7280"/>
+    <text x="480" y="148" font-size="8.6" fill="#fff" text-anchor="middle">Envoy: request handed to the landing worker → its answer (includes the whole Mumbai trip)</text>
+
+    <!-- mumbai upstream -->
+    <text x="0" y="182" font-weight="700">Mumbai upstream</text>
+    <text x="0" y="194" fill="#5b636e" font-size="8.4">gateway log, ap-south-1</text>
+    <rect x="452" y="172" width="236" height="16" rx="3" fill="#6b7280"/>
+    <text x="570" y="184" font-size="8.6" fill="#fff" text-anchor="middle">handed to Mumbai worker → its answer</text>
+
+    <!-- forward_ms -->
+    <text x="0" y="218" font-weight="700" fill="#2563eb">forward_ms</text>
+    <text x="0" y="230" fill="#5b636e" font-size="8.4">tool_calls</text>
+    <rect x="388" y="208" width="182" height="16" rx="3" fill="#2563eb"/>
+    <text x="479" y="220" font-size="8.6" fill="#fff" text-anchor="middle">landed_at → Mumbai arrival</text>
+
+    <!-- boot -->
+    <text x="0" y="254" font-weight="700" fill="#7c3aed">boot_time</text>
+    <text x="0" y="266" fill="#5b636e" font-size="8.4">function log "booted"</text>
+    <rect x="272" y="244" width="56" height="16" rx="3" fill="#7c3aed"/>
+    <rect x="512" y="244" width="56" height="16" rx="3" fill="#7c3aed"/>
+    <text x="300" y="256" font-size="8.4" fill="#fff" text-anchor="middle">landing</text>
+    <text x="540" y="256" font-size="8.4" fill="#fff" text-anchor="middle">Mumbai</text>
+
+    <!-- latency -->
+    <text x="0" y="290" font-weight="700" fill="#15803d">latency_ms, timings</text>
+    <text x="0" y="302" fill="#5b636e" font-size="8.4">tool_calls</text>
+    <rect x="632" y="280" width="56" height="16" rx="3" fill="#15803d"/>
+    <text x="660" y="292" font-size="8.4" fill="#fff" text-anchor="middle">handler</text>
+
+    <!-- not measured alone -->
+    <text x="0" y="326" font-weight="700" fill="#b42318">no number alone</text>
+    <text x="0" y="338" fill="#5b636e" font-size="8.4">only by subtraction</text>
+    <g fill="#fdecea" stroke="#b42318" stroke-dasharray="3 2">
+      <rect x="152" y="316" width="56" height="16" rx="3"/>
+      <rect x="212" y="316" width="56" height="16" rx="3"/>
+      <rect x="332" y="316" width="56" height="16" rx="3"/>
+      <rect x="452" y="316" width="56" height="16" rx="3"/>
+      <rect x="572" y="316" width="56" height="16" rx="3"/>
+      <rect x="692" y="316" width="56" height="16" rx="3"/>
+      <rect x="752" y="316" width="56" height="16" rx="3"/>
+    </g>
+    <g font-size="8.4" fill="#b42318" text-anchor="middle">
+      <text x="180" y="328">client</text><text x="240" y="328">derive</text><text x="360" y="328">derive</text>
+      <text x="480" y="328">derive</text><text x="600" y="328">derive</text><text x="720" y="328">derive</text><text x="780" y="328">client</text>
+    </g>
+  </g>
+
+  <!-- off-path -->
+  <line x1="150" y1="356" x2="810" y2="356" stroke="#d0d7de"/>
+  <text x="0" y="378" font-size="9.4" font-weight="700">after the answer</text>
+  <text x="0" y="390" font-size="8.4" fill="#5b636e">not on the caller's path</text>
+  <rect x="632" y="368" width="176" height="16" rx="3" fill="#fff" stroke="#15803d" stroke-dasharray="3 2"/>
+  <text x="720" y="380" font-size="8.4" fill="#15803d" text-anchor="middle">tool_calls insert (waitUntil)</text>
+</svg>
+<figcaption>Figure 2. Grey bars: Supabase's gateway log (Envoy's <code>x-envoy-upstream-service-time</code>: the upstream's
+processing time plus the network between Envoy and it). Blue, purple, green: what our code and the function log record.
+Red: stages no number covers on its own; "derive" means it can be had by subtracting the bars above once each call carries
+its request ids (section 3).</figcaption>
+</figure>
+
+<table class="stages">
+  <tr><th style="width:4%">#</th><th style="width:28%">Stage</th><th>What happens</th><th style="width:30%">Shown by</th></tr>
+  <tr><td><span class="badge">1</span></td><td>Claude → us-east-1 gateway</td><td>HTTPS from Claude's servers to Cloudflare / Envoy.</td><td><span class="tag none">client only</span></td></tr>
+  <tr><td><span class="badge">2</span></td><td>landing pre-boot <i>(cold)</i></td><td>Supabase places and starts an isolate.</td><td><span class="tag join">derive</span> landing upstream − rest</td></tr>
+  <tr><td><span class="badge">3</span></td><td>landing boot <i>(cold)</i></td><td>Our module loads (imports, top-level setup).</td><td><span class="tag ok">boot_time</span></td></tr>
+  <tr><td><span class="badge">4</span></td><td>decide and forward</td><td><code>Deno.serve</code>: reads the body, <code>needsDbRegion</code>; a handshake is answered here and stops. Otherwise stamps <code>landed_at</code> and fetches with <code>x-region: ap-south-1</code>.</td><td><span class="tag join">derive</span></td></tr>
+  <tr><td><span class="badge">5</span></td><td>cross to the Mumbai gateway</td><td>Inside Supabase's network; route not visible to us.</td><td><span class="tag ok">forward_ms</span> (with 6–7)</td></tr>
+  <tr><td><span class="badge">6</span></td><td>Mumbai pre-boot <i>(cold)</i></td><td>As stage 2, next to the database.</td><td><span class="tag join">derive</span> cold − warm forward_ms − boot</td></tr>
+  <tr><td><span class="badge">7</span></td><td>Mumbai boot <i>(cold)</i></td><td>As stage 3.</td><td><span class="tag ok">boot_time</span></td></tr>
+  <tr><td><span class="badge">8</span></td><td>token check, MCP parse</td><td><code>handle()</code>: <code>jwtVerify</code> (a new worker fetches the auth server's keys first: <code>createRemoteJWKSet</code> loads them on first use), then the MCP SDK builds a server and parses the call.</td><td><span class="tag join">derive</span> Mumbai upstream − latency_ms</td></tr>
+  <tr><td><span class="badge">9</span></td><td>tool handler</td><td>The tool runs; its queries go to PostgREST. A new worker opens its first connection here.</td><td><span class="tag ok">latency_ms</span> · steps in <code>timings</code></td></tr>
+  <tr><td><span class="badge">10</span></td><td>answer back to us-east-1</td><td>Mumbai → gateways → landing worker, streamed back out.</td><td><span class="tag join">derive</span> landing − Mumbai upstream</td></tr>
+  <tr><td><span class="badge">11</span></td><td>answer to Claude</td><td>Gateway → Claude.</td><td><span class="tag none">client only</span></td></tr>
+</table>
+
+<h2 class="page-break">3. What each number can tell</h2>
+<table>
+  <tr><th style="width:22%">Number</th><th style="width:20%">Where</th><th style="width:10%">Stages</th><th>What it reveals</th><th style="width:15%">Today</th></tr>
+  <tr><td>cold / warm</td><td>boot event's <code>request_id</code> = the request's</td><td>per request</td><td>Whether this request started its worker. Exact, from Supabase's own records; no idle-time guess.</td><td><span class="tag ok">logs</span></td></tr>
+  <tr><td><code>boot_time</code></td><td>function log, <code>booted</code></td><td>3, 7</td><td>Time to load our module. Grows with imports and top-level work.</td><td><span class="tag ok">logs</span></td></tr>
+  <tr><td>upstream time</td><td>gateway log, per request</td><td>2–10 (landing)<br>6–9 (Mumbai)</td><td>Everything behind the gateway in that region, cold or warm. The only number that includes pre-boot.</td><td><span class="tag ok">logs</span></td></tr>
+  <tr><td><code>forward_ms</code></td><td><code>tool_calls</code></td><td>5–7</td><td>The crossing plus, when cold, the Mumbai worker's start. Two hosts' clocks: one way only.</td><td><span class="tag ok">table</span></td></tr>
+  <tr><td><code>latency_ms</code>, <code>timings</code></td><td><code>tool_calls</code></td><td>9</td><td>The tool itself, and each query step (a cold first connection shows up here).</td><td><span class="tag ok">table</span></td></tr>
+  <tr><td>token check + parse</td><td>Mumbai upstream − <code>latency_ms</code> (− boot when cold)</td><td>8</td><td>Cost of auth (incl. the first key fetch) and MCP setup per call.</td><td><span class="tag join">needs ids</span></td></tr>
+  <tr><td>pre-boot</td><td>upstream − boot − the rest</td><td>2, 6</td><td>Supabase's own start-up overhead before our code runs.</td><td><span class="tag join">needs ids</span></td></tr>
+  <tr><td>landing + way back</td><td>landing upstream − Mumbai upstream</td><td>2–5, 10</td><td>The cost of having two regions.</td><td><span class="tag join">needs ids</span></td></tr>
+  <tr><td>per-tool cold cost</td><td><code>tool_calls</code> ⋈ logs</td><td>all</td><td>Which tools pay most when cold.</td><td><span class="tag join">needs ids</span></td></tr>
+  <tr><td>stages 1 and 11</td><td>a client (<code>scripts/bench*.ts</code>)</td><td>1, 11</td><td>Claude ↔ gateway. No server record exists.</td><td><span class="tag none">client only</span></td></tr>
+</table>
+<p><b>"needs ids"</b>: the join needs each <code>tool_calls</code> row to carry the forwarded request's <code>sb-request-id</code> and
+<code>SB_EXECUTION_ID</code> (both readable inside the Mumbai worker, confirmed 2026-11-30) and the landing request's two ids,
+passed along in headers like <code>landed_at</code>. Added 2026-11-30 (columns <code>request_id</code>, <code>execution_id</code>,
+<code>landed_request_id</code>, <code>landed_execution_id</code>); <code>deno task cold-report --hours N</code> does every join above.
+Gateway and function logs are read 24 hours (and at most 1,000 rows) per query; on 2026-11-30 they still went back
+to 10-11, when the function was created.</p>
+
+<h2 class="page-break">4. Measured: 2026-11-23 08:44 → 11-30 08:13 UTC</h2>
+<p>From the gateway log (3,718 <code>mcp</code> requests), the function log (1,229 boots) and <code>tool_calls</code> (1,174 calls).
+Milliseconds, p50 / p95.</p>
+<table>
+  <tr><th>Requests</th><th class="num">n</th><th class="num">cold</th><th class="num">boot (cold)</th><th class="num">upstream cold</th><th class="num">upstream warm</th></tr>
+  <tr><td>Mumbai: forwarded requests</td><td class="num">1,789</td><td class="num">579 (32%)</td><td class="num">108 / 137</td><td class="num">664 / 1,338</td><td class="num">123 / 701</td></tr>
+  <tr><td>landing, us-east-1 (handshakes included)</td><td class="num">1,762</td><td class="num">518 (29%)</td><td class="num">116 / 158</td><td class="num">1,336 / 2,001</td><td class="num">647 / 1,382</td></tr>
+</table>
+<table>
+  <tr><th>tool_calls, same window</th><th class="num">n</th><th class="num">p50 / p95</th></tr>
+  <tr><td><code>forward_ms</code> (cold and warm together)</td><td class="num">1,174</td><td class="num">255 / 789</td></tr>
+  <tr><td><code>latency_ms</code> (cold and warm together)</td><td class="num">1,174</td><td class="num">130 / 610</td></tr>
+</table>
+<table>
+  <tr><th>Workers</th><th class="num"></th></tr>
+  <tr><td>workers started (all regions)</td><td class="num">1,228</td></tr>
+  <tr><td>requests per worker, p50 / max</td><td class="num">2 / 16</td></tr>
+  <tr><td>longest span between a worker's first and last request</td><td class="num">74 s</td></tr>
+</table>
+<p>Not split cold/warm here: <code>forward_ms</code>, <code>latency_ms</code> and stages 2, 6, 8, 10. They need the request-id join;
+until then any split is a guess from idle time or timestamps, which this document leaves out.</p>
+
+<div class="note"><b>Unexplained:</b> the Mumbai gateway saw 1,789 forwarded requests but <code>tool_calls</code> has 1,174 rows for
+the same window. The landing worker forwards every method except <code>initialize</code>, <code>ping</code>,
+<code>tools/list</code> and notifications, so other MCP methods may account for the difference; not checked. The request-id join
+will show which requests have no row.</div>
+
+</body>
+</html>

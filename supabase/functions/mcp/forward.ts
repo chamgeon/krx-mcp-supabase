@@ -19,6 +19,16 @@ export const CLIENT_HEADER = 'x-mcp-client'
 export const FORWARD_MS_HEADER = 'x-mcp-forward-ms'
 const MAX_FORWARD_MS = 60_000 // anything outside ±this is a bad stamp or clock, not a hop
 
+// Ids that join a call to Supabase's logs (scripts/cold_report.ts). The gateway gives every request an id, sent to the
+// worker as sb-request-id; each worker has an execution id (SB_EXECUTION_ID). The gateway log (per-request timings)
+// and the function log ("booted" events) carry both. A forwarded call has two requests and two workers: the landing
+// copy's ids travel in the headers below, and its sb-request-id isn't passed on (the database region's gateway sets
+// its own).
+export const REQUEST_ID_HEADER = 'sb-request-id'
+export const LANDED_REQUEST_ID_HEADER = 'x-mcp-landed-request-id'
+export const LANDED_EXECUTION_ID_HEADER = 'x-mcp-landed-execution-id'
+const MAX_ID = 64
+
 /** Forward when a target region is configured, this copy runs elsewhere, and the request wasn't forwarded already. */
 export function shouldForward(dbRegion: string | undefined, hereRegion: string | undefined, headers: Headers): boolean {
   if (!dbRegion) return false // not configured: local stack, tests
@@ -62,9 +72,15 @@ export function forwardUrl(publicMcpUrl: string, requestUrl: string): string {
 
 /**
  * Request headers for the forwarded call: everything the caller sent (auth, User-Agent, MCP headers), plus the pin,
- * and when (`landedAt`, ms since epoch) and where the request landed.
+ * when (`landedAt`, ms since epoch) and where the request landed, and the landing request's and worker's ids.
  */
-export function forwardHeaders(headers: Headers, dbRegion: string, landedIn: string | undefined, landedAt: number): Headers {
+export function forwardHeaders(
+  headers: Headers,
+  dbRegion: string,
+  landedIn: string | undefined,
+  landedAt: number,
+  landedExecutionId?: string,
+): Headers {
   const h = new Headers(headers)
   h.delete('host')
   h.delete('content-length') // recomputed from the body
@@ -76,6 +92,12 @@ export function forwardHeaders(headers: Headers, dbRegion: string, landedIn: str
   const client = headers.get('user-agent')
   if (client) h.set(CLIENT_HEADER, client)
   else h.delete(CLIENT_HEADER)
+  h.delete(REQUEST_ID_HEADER)
+  const landedRequestId = headers.get(REQUEST_ID_HEADER)
+  if (landedRequestId) h.set(LANDED_REQUEST_ID_HEADER, landedRequestId)
+  else h.delete(LANDED_REQUEST_ID_HEADER)
+  if (landedExecutionId) h.set(LANDED_EXECUTION_ID_HEADER, landedExecutionId)
+  else h.delete(LANDED_EXECUTION_ID_HEADER)
   return h
 }
 
@@ -99,6 +121,12 @@ export function arrivalHeaders(headers: Headers, arrivedAt: number): Headers {
     h.delete(LANDED_IN_HEADER)
     h.delete(CLIENT_HEADER)
   }
+  // The landing ids are kept for any forwarded request (they don't depend on the clocks), else dropped
+  for (const k of [LANDED_REQUEST_ID_HEADER, LANDED_EXECUTION_ID_HEADER]) {
+    const v = h.get(k)
+    if (h.has(FORWARDED_HEADER) && v) h.set(k, v.slice(0, MAX_ID))
+    else h.delete(k)
+  }
   return h
 }
 
@@ -108,6 +136,44 @@ export type Hop = { landedIn: string | null; forwardMs: number | null }
 export function hopFrom(headers: Headers | undefined): Hop {
   const fwd = headers?.get(FORWARD_MS_HEADER)
   return { landedIn: headers?.get(LANDED_IN_HEADER) ?? null, forwardMs: fwd ? Number(fwd) : null }
+}
+
+/** The ids a tool call is logged with, from headers that went through arrivalHeaders; null where unknown (locally) */
+export type CallIds = {
+  requestId: string | null
+  executionId: string | null
+  landedRequestId: string | null
+  landedExecutionId: string | null
+}
+
+export function idsFrom(headers: Headers | undefined, executionId: string | undefined): CallIds {
+  return {
+    requestId: headers?.get(REQUEST_ID_HEADER)?.slice(0, MAX_ID) || null,
+    executionId: executionId?.slice(0, MAX_ID) || null,
+    landedRequestId: headers?.get(LANDED_REQUEST_ID_HEADER) || null,
+    landedExecutionId: headers?.get(LANDED_EXECUTION_ID_HEADER) || null,
+  }
+}
+
+/**
+ * What a request body asks for, for the log: the JSON-RPC method of each message, with the tool name for a tools/call
+ * ("tools/call get_daily_movers"; a batch is comma-separated). Never the arguments. null if it isn't JSON-RPC.
+ */
+export function rpcSummary(text: string): string | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  const parts = (Array.isArray(parsed) ? parsed : [parsed]).map((m) => {
+    const msg = m as { method?: unknown; params?: { name?: unknown } } | null
+    if (typeof msg?.method !== 'string') return 'response'
+    const method = msg.method.slice(0, 64)
+    const tool = msg.params?.name
+    return method === 'tools/call' && typeof tool === 'string' ? `${method} ${tool.slice(0, 64)}` : method
+  })
+  return parts.length ? parts.join(', ') : null
 }
 
 /**

@@ -31,13 +31,17 @@ import { registerXTools } from './x.ts'
 import { early, type Step, step, timeCall } from './timing.ts'
 import {
   arrivalHeaders,
+  type CallIds,
   clientOf,
+  FORWARDED_HEADER,
   forwardHeaders,
   forwardUrl,
   type Hop,
   hopFrom,
+  idsFrom,
   needsDbRegion,
   responseHeaders,
+  rpcSummary,
   shouldForward,
 } from './forward.ts'
 import {
@@ -173,15 +177,18 @@ function json(data: unknown) {
 // Usage logging: every tool call becomes one row in public.tool_calls. The insert runs after the response
 // (EdgeRuntime.waitUntil), so logging never slows a tool down, and a failed insert never breaks one.
 // hop: where the request landed and the forward time, when it was forwarded here (forward.ts)
+// ids: the gateway's request ids and the workers' execution ids, to join Supabase's logs (forward.ts, CallIds)
 type Caller = {
   userId: string | null
   auth: 'oauth' | 'shared_key'
   client: string | null
   hop: Hop
+  ids: CallIds
 }
 
-// The region this copy runs in (set by Supabase; unset locally)
+// The region this copy runs in, and this worker's id (both set by Supabase; unset locally)
 const HERE_REGION = Deno.env.get('SB_REGION') || null
+const EXECUTION_ID = Deno.env.get('SB_EXECUTION_ID') || undefined
 
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined
 
@@ -214,6 +221,10 @@ function logCall(
     landed_in: caller.hop.landedIn,
     forward_ms: caller.hop.forwardMs,
     handled_in: HERE_REGION,
+    request_id: caller.ids.requestId,
+    execution_id: caller.ids.executionId,
+    landed_request_id: caller.ids.landedRequestId,
+    landed_execution_id: caller.ids.landedExecutionId,
   }
   const p = supabase.from('tool_calls').insert(row).then(({ error }) => {
     if (error) console.error('tool_calls insert failed:', error.message)
@@ -272,6 +283,7 @@ const handler = createMcpHandler((ctx) => {
     client: clientOf(ctx.requestInfo?.headers),
     // Set by Deno.serve below (arrivalHeaders), never taken from the caller as sent
     hop: hopFrom(ctx.requestInfo?.headers),
+    ids: idsFrom(ctx.requestInfo?.headers, EXECUTION_ID),
   }
   const server = withLogging(new McpServer({ name: 'kr-stock-movers', version: '0.1.0' }), caller)
 
@@ -899,9 +911,17 @@ async function handleHere(req: Request): Promise<Response> {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
 }
 
+// One log line per forwarded request: its method (and tool), never the arguments. The function log carries the
+// request id, so a forwarded request with no tool_calls row (rejected arguments, another method) can be identified.
+function logRpc(req: Request) {
+  const p = req.text().then((t) => console.log(`rpc ${rpcSummary(t) ?? 'not json-rpc'}`)).catch(() => {})
+  if (typeof EdgeRuntime !== 'undefined') EdgeRuntime.waitUntil(p)
+}
+
 Deno.serve(async (req) => {
   const arrivedAt = Date.now()
   if (!shouldForward(DB_REGION, HERE_REGION ?? undefined, req.headers)) {
+    if (req.headers.has(FORWARDED_HEADER) && req.body) logRpc(req.clone())
     // Handled here: record the hop from the landing copy if this was forwarded (forward_ms in tool_calls)
     return handleHere(new Request(req, { headers: arrivalHeaders(req.headers, arrivedAt) }))
   }
@@ -917,7 +937,7 @@ Deno.serve(async (req) => {
   try {
     const res = await fetch(forwardUrl(MCP_URL, req.url), {
       method: req.method,
-      headers: forwardHeaders(req.headers, DB_REGION!, HERE_REGION ?? undefined, Date.now()),
+      headers: forwardHeaders(req.headers, DB_REGION!, HERE_REGION ?? undefined, Date.now(), EXECUTION_ID),
       body,
       redirect: 'manual',
     })

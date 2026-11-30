@@ -7,7 +7,12 @@ import {
   CLIENT_HEADER,
   clientOf,
   hopFrom,
+  idsFrom,
+  LANDED_EXECUTION_ID_HEADER,
+  LANDED_REQUEST_ID_HEADER,
   needsDbRegion,
+  REQUEST_ID_HEADER,
+  rpcSummary,
   FORWARD_MS_HEADER,
   FORWARDED_HEADER,
   forwardHeaders,
@@ -149,4 +154,45 @@ Deno.test('client: a direct request logs its own User-Agent; a caller-sent clien
   assertEquals(clientOf(arrivalHeaders(direct, 1_000_000)), 'openai-mcp/1.0.0')
   assertEquals(clientOf(arrivalHeaders(new Headers(), 1_000_000)), null)
   assertEquals(clientOf(undefined), null)
+})
+
+// ---- Ids that join a call to Supabase's logs ----
+
+Deno.test('ids: the landing request and worker travel with the forward; its sb-request-id does not', () => {
+  const sent = forwardHeaders(new Headers({ [REQUEST_ID_HEADER]: 'req-landing' }), 'ap-south-1', 'us-east-1', 1_000_000, 'exec-landing')
+  assertEquals(sent.has(REQUEST_ID_HEADER), false) // the database region's gateway sets its own
+  assertEquals([sent.get(LANDED_REQUEST_ID_HEADER), sent.get(LANDED_EXECUTION_ID_HEADER)], ['req-landing', 'exec-landing'])
+  // as it arrives: the Mumbai gateway's id is on the request
+  sent.set(REQUEST_ID_HEADER, 'req-mumbai')
+  assertEquals(idsFrom(arrivalHeaders(sent, 1_000_100), 'exec-mumbai'), {
+    requestId: 'req-mumbai',
+    executionId: 'exec-mumbai',
+    landedRequestId: 'req-landing',
+    landedExecutionId: 'exec-landing',
+  })
+})
+
+Deno.test('ids: kept for a forward with a bad clock stamp; dropped when a caller sends them directly', () => {
+  const badClock = new Headers({ [FORWARDED_HEADER]: '1', [LANDED_AT_HEADER]: 'abc', [LANDED_REQUEST_ID_HEADER]: 'req-landing' })
+  assertEquals(idsFrom(arrivalHeaders(badClock, 1_000_000), undefined).landedRequestId, 'req-landing')
+  const direct = new Headers({ [REQUEST_ID_HEADER]: 'req', [LANDED_REQUEST_ID_HEADER]: 'fake', [LANDED_EXECUTION_ID_HEADER]: 'fake' })
+  assertEquals(idsFrom(arrivalHeaders(direct, 1_000_000), 'exec'), {
+    requestId: 'req',
+    executionId: 'exec',
+    landedRequestId: null,
+    landedExecutionId: null,
+  })
+  // a forward from a copy that had no ids (locally): none invented
+  const local = forwardHeaders(new Headers(), 'ap-south-1', undefined, 1_000_000)
+  assertEquals([local.has(LANDED_REQUEST_ID_HEADER), local.has(LANDED_EXECUTION_ID_HEADER)], [false, false])
+  assertEquals(idsFrom(undefined, undefined), { requestId: null, executionId: null, landedRequestId: null, landedExecutionId: null })
+})
+
+Deno.test('rpcSummary: method and tool name only, never the arguments', () => {
+  const call = { ...rpc('tools/call'), params: { name: 'get_daily_movers', arguments: { date: '2026-11-30' } } }
+  assertEquals(rpcSummary(JSON.stringify(call)), 'tools/call get_daily_movers')
+  assertEquals(rpcSummary(JSON.stringify([rpc('resources/list'), call])), 'resources/list, tools/call get_daily_movers')
+  assertEquals(rpcSummary(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} })), 'response')
+  assertEquals(rpcSummary('not json'), null)
+  assertEquals(rpcSummary('[]'), null)
 })

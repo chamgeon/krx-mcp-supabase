@@ -255,8 +255,26 @@ What was done and why. Oldest first; new entries go at the bottom.
 - Decided not to do: an outside check that the report arrives (the operator watches for it); Telegram bursts of
   more than 100 posts between polls (5 pages of 20: ~30 h of the busiest channel).
 
+## 2026-11-30 — Cold calls: measured from Supabase's logs
+- Supabase's logs already record what a cold call costs: the gateway log has each request's upstream time
+  (`x-envoy-upstream-service-time`) and worker (`execution_id`); the function log has a `booted` event with the request
+  that started the worker (1,228 of 1,229 boots match a request). Read 24 h per query, at most 1,000 rows; on 11-30
+  they still went back to 10-11 (the function's first weeks), so retention isn't the limit yet.
+- 11-23 → 11-30: 32% of forwarded requests started a Mumbai worker (boot p50 108 ms); Mumbai upstream p50 664 ms cold vs
+  123 ms warm. `tool_calls` alone can't show it: `latency_ms` starts at the tool handler, and the landing worker's
+  start-up is in no column. Request ids are readable in the worker (`sb-request-id`, `SB_EXECUTION_ID`; checked with
+  a one-off deploy, reverted).
+- `tool_calls` now stores both workers' request and execution ids (the landing copy passes its own in headers), and
+  Mumbai logs one `rpc <method> [tool]` line per forwarded request (never arguments). `deno task cold-report
+  [--hours N]` joins them on demand; no scheduled job.
+- Unexplained: 1,789 forwarded requests vs 1,174 `tool_calls` rows in the same week, nearly all tool-call sized.
+- `docs/network.pdf` rewritten (source `docs/network.html`): each stage from gateway to answer, and the number that
+  shows it.
+
 ## Open
-- Cold calls (+2.2–3.5 s each, every tool): keep-warm ping vs. moving the project to `us-east-1`. A ping keeps workers
+- Cold calls: `deno task cold-report` once calls carry ids, before deciding keep-warm ping vs. moving to `us-east-1`.
+  The 615 forwarded requests without a row: section 4 of the report (rpc lines).
+- Cold calls (+2.2–3.5 s each end to end in the 11-18 bench): keep-warm ping vs. moving the project to `us-east-1`. A ping keeps workers
   alive but probably not the DB connection (a 60 s pause already pays ~400–600 ms). Also `screen_stocks`' cold SQL
   (1.3–1.9 s vs ~0.25 s warm): `explain (analyze, buffers)` after idle. PERF-1 / PERF-6 need re-measuring with warm
   and after-idle calls apart (`deno task bench --region us-east-1`, after 15:30).

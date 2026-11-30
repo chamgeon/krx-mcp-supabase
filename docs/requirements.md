@@ -284,4 +284,7 @@ Database size (CAP-1): `select pg_size_pretty(pg_database_size(current_database(
 Warm latency (PERF-5, PERF-6): `deno task bench --region us-east-1`. Cold latency (PERF-7, PERF-9–11):
 `deno task bench:cold`, see [2.3](#23-performance-cold-scriptsbench_coldts). Results go to `bench-results/`.
 
+Cold vs warm from production (who started a worker, boot time, upstream time per region, per tool):
+`deno task cold-report [--hours N]` (the logs went back to 10-11, the function's start, when checked on 11-30). See `docs/network.pdf`.
+
 Run any of these against production read-only with `supabase db query --remote --read-only "<sql>"`.
