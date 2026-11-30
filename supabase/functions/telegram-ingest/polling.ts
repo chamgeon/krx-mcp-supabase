@@ -34,15 +34,19 @@ export async function pollChannels(
 
   async function worker() {
     let first = true
-    while (!stopped && next < channels.length) {
+    while (!stopped) {
       if (now() >= opts.deadline) {
         stopped = { reason: 'deadline', message: `poll stopped at the ${POLL_DEADLINE_MS / 1000} s deadline` }
         return
       }
+      // Take the channel before the pause: taken after it, the others could have taken the last ones meanwhile, and
+      // this worker read past the end of the list (11-30 16:05: polls of a channel "undefined", and its alerts)
+      const i = next++
+      if (i >= channels.length) return
       if (!first && opts.pauseMs) await new Promise((r) => setTimeout(r, opts.pauseMs))
       first = false
-      if (stopped) return
-      const r = await sync(channels[next++])
+      if (stopped) return // taken but not polled: in not_polled
+      const r = await sync(channels[i])
       results.push(r)
       unreachableRun = r.unreachable ? unreachableRun + 1 : 0
       if (unreachableRun >= OUTAGE_AFTER && !stopped) {

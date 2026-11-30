@@ -248,7 +248,10 @@ What was done and why. Oldest first; new entries go at the bottom.
   a holiday once KRX has a later day (KIS's "not a trading day" alone isn't trusted: wrong once, a day would be
   skipped for good).
 - Telegram: 4 channels polled at a time (one after another reached the 60 s deadline at ~35 channels; 50 allowed).
-  The outage rule counts in the order channels finish.
+  The outage rule counts in the order channels finish. Deployed with a race (16:05–): a worker checked a channel was
+  left, paused 300 ms, then read past the end of the list, so runs polled a channel "undefined", failed, and alerted
+  "channel undefined started failing" every few minutes (no data harmed: every real channel was polled). Fixed: a
+  worker takes its channel before the pause; a test with pauses and 4 workers fails on the old loop.
 - Decided not to do: an outside check that the report arrives (the operator watches for it); Telegram bursts of
   more than 100 posts between polls (5 pages of 20: ~30 h of the busiest channel).
 

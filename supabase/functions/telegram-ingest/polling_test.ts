@@ -62,3 +62,16 @@ Deno.test('pollChannels: in parallel, an outage still stops the loop; channels a
   assertEquals(asked, ['a', 'b', 'c'])
   assertEquals(out.not_polled, ['d', 'e'])
 })
+
+Deno.test('pollChannels: with a pause between a worker\'s channels, each channel is polled once and nothing else', async () => {
+  // 11-30 16:05: a worker found a channel left, paused, and by then the others had taken them: it polled "undefined"
+  for (const n of [1, 3, 5, 9, 12]) {
+    const list = Array.from({ length: n }, (_, i) => `ch${i}`)
+    const asked: unknown[] = []
+    const out = await pollChannels(list, async (c) => (asked.push(c), await wait(1), ok(c)), {
+      deadline: Infinity, pauseMs: 15, concurrency: POLL_CONCURRENCY,
+    })
+    assertEquals([...asked].sort(), [...list].sort(), `${n} channels`)
+    assertEquals([out.results.length, out.not_polled, out.stopped], [n, [], undefined])
+  }
+})
