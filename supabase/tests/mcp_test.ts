@@ -340,8 +340,8 @@ test('get_market_overview: KR / US indices, KRW/USD and yields with changes; emp
   await admin.from('market_quotes').delete().neq('symbol', '')
   const empty = await call('get_market_overview')
   assertEquals(
-    [empty.kr_indices, empty.us_indices, empty.fx, empty.kr_government_bonds, empty.us_treasury_yields, empty.commodities, empty.crypto, empty.note],
-    [[], [], [], [], [], [], [], 'No market data collected yet.'],
+    [empty.kr_indices, empty.us_indices, empty.fx, empty.bok_base_rate, empty.kr_government_bonds, empty.us_treasury_yields, empty.commodities, empty.crypto, empty.note],
+    [[], [], [], [], [], [], [], [], 'No market data collected yet.'],
   )
 
   const at = '2026-11-26T04:10:00Z' // 13:10 KST
@@ -349,6 +349,7 @@ test('get_market_overview: KR / US indices, KRW/USD and yields with changes; emp
     ({ symbol, kind, name, price, prev_close: prev, unit, value_date: '2026-11-26', source, fetched_at: at })
   const ins = await admin.from('market_quotes').insert([
     q('KR10Y', 'rate', '국고채 10년', 3.816, 3.761, '%'),
+    q('KRBASE', 'rate', '한국은행 기준금리', 3.25, 3, '%', 'ecos'),
     q('USDKRW', 'fx', '원/달러', 1342.9, 1344.3, 'KRW'),
     q('KOSDAQ', 'index', 'KOSDAQ', 663.54, 650.64, 'pt'),
     q('KOSPI', 'index', 'KOSPI', 4757.43, 4697.51, 'pt'),
@@ -365,7 +366,8 @@ test('get_market_overview: KR / US indices, KRW/USD and yields with changes; emp
     assertEquals(r.us_indices.map((x: Json) => x.symbol), ['SPX', 'DJI'])
     assertEquals([r.us_indices[0].change, r.us_indices[0].change_pct], [-18.31, -0.25])
     assertEquals(r.us_treasury_yields.map((x: Json) => [x.symbol, x.change_bp]), [['US10Y', -5.6]])
-    assertEquals(r.kr_government_bonds.map((x: Json) => x.symbol), ['KR10Y'])
+    assertEquals(r.kr_government_bonds.map((x: Json) => x.symbol), ['KR10Y']) // the base rate isn't a bond
+    assertEquals(r.bok_base_rate.map((x: Json) => [x.symbol, x.value, x.change_bp]), [['KRBASE', 3.25, 25]])
     assertEquals([r.commodities[0].symbol, r.commodities[0].unit, r.commodities[0].change, r.commodities[0].change_pct], ['GOLD', 'USD', 42.4, 1.19])
     assertEquals([r.crypto[0].symbol, r.crypto[0].change], ['BTC', 292.66])
     assertEquals(r.kr_indices[0], {

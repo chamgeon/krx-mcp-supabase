@@ -280,6 +280,17 @@ What was done and why. Oldest first; new entries go at the bottom.
 - First 21 h (p50, ms): Mumbai upstream 710 cold vs 128 warm; landing in us-east-1 1,315 cold vs 709 warm.
   Forwarded non-tool methods (`subscriptions/listen` about every 2.5 min in bursts, `server/discover`) each started
   a Mumbai worker.
+- `live_prices` cleanup checked: after the 11-30 18:00 report the oldest day is 11-20 (8 days, ~2,771 rows each).
+- Yahoo over a full US session (Mon 11-30, 13:03–21:58 UTC): 108 of 108 `us` runs ok, every run stored every tracked
+  symbol (749–777) and all 10 market values, no 429. `global` 144 a day, none failed since 11-26.
+- 국고채 at 18:30 is final: 11-27's six stored values equal KIS's previous close read on 11-30. Runs 11-26/27/30 all
+  had the day's value by 18:30.
+- **Decided:** no US 2Y (the only source considered, Treasury.gov, is daily). US yields stay 13W/5Y/10Y/30Y.
+- BOK base rate added (`KRBASE`): ECOS table 722Y001 item 0101000, daily series, fetched with the `bonds` set at
+  18:30. **Why the `sample` key:** ECOS sign-up unavailable (12-01); it allows 10 rows per call, and 10 days are asked.
+  A registered key goes in `ECOS_API_KEY`. ECOS runs ~2 days behind (12-01: newest 11-29; the 11-26 hike to 3.25%
+  shows from 11-26). `prev_close` = the day before, like other rows. `get_market_overview` lists it as `bok_base_rate`,
+  apart from the bonds.
 
 ## Open
 - Cold calls, first: a new worker's own first-request work. A cold Mumbai worker costs ~+540 ms (upstream p50 664 vs
@@ -303,6 +314,3 @@ What was done and why. Oldest first; new entries go at the bottom.
   need re-measuring with warm and after-idle calls apart (`deno task bench --region us-east-1`, after 15:30).
 - Load benchmark (`bench:load`, not built): latency and errors at 1 → 50 concurrent calls, read-only tools, operator
   key, short runs.
-- After the 11-30 18:00 report: the oldest `live_prices` day should be 11-20 (11-19 is kept until then: 10 days).
-- Markets: the 18:30 국고채 value is the day's final one; Yahoo 429s over a full US session (the `us` set first ran on
-  Thanksgiving; Monday 11-30). Not collected: BOK base rate (ECOS key), US 2Y (Treasury.gov daily).

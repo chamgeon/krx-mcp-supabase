@@ -2,14 +2,14 @@
 // previous close; no history), and tracked US stocks / ETFs into public.us_quotes (same, one row per ticker).
 //
 //   POST /functions/v1/market-ingest?set=live    -> KIS: KRW/USD; plus KOSPI / KOSDAQ during 09:00–15:40 KST
-//   POST /functions/v1/market-ingest?set=bonds   -> KIS: 국고채 1/3/5/10/20/30년 yields
+//   POST /functions/v1/market-ingest?set=bonds   -> KIS: 국고채 1/3/5/10/20/30년 yields; ECOS: BOK base rate
 //   POST /functions/v1/market-ingest?set=us      -> Yahoo Finance (yahoo-finance2): US indices and Treasury yields
 //                                                   (market_quotes), and the US tickers mentioned in Telegram / X
 //                                                   posts in the last 90 days plus fixed ETFs (us_quotes); ./us.ts
 //   POST /functions/v1/market-ingest?set=global  -> Yahoo Finance: gold and silver futures, Bitcoin (market_quotes)
 //
 // Called by pg_cron (sql/cron.example.sql): `live` every 5 min 09:00–02:00 KST on weekdays (the Seoul FX session),
-// `bonds` once a day at 18:30 KST, `us` every 5 min 22:00–06:55 KST on US weekdays, `global` every 10 min every day.
+// `bonds` at 18:30 KST on weekdays, `us` every 5 min 22:00–06:55 KST on US weekdays, `global` every 10 min every day.
 // Protected by the x-ingest-secret header. Each set is recorded as its own job (market-ingest-live / -bonds / -us /
 // -global). KIS symbols are fetched one by one, so one failing symbol doesn't stop the others; the run then fails (500)
 // and names it, and the alert goes out as for other jobs. Yahoo is one call per 1,000 symbols: a failed call fails the
@@ -19,11 +19,15 @@ import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { isTokenRejected, kisGet, withKisToken } from '../_shared/kis.ts'
 import { allRows, monitored, refuse } from '../_shared/ops.ts'
-import { BONDS, chartDate, FX, inIndexHours, INDICES, type Kind, parseChart, parseIndex, type Quote } from './parse.ts'
+import { fetchRetry } from '../_shared/net.ts'
+import { BOK_BASE, BONDS, chartDate, FX, inIndexHours, INDICES, type Kind, parseChart, parseEcosBaseRate, parseIndex, type Quote } from './parse.ts'
 import YahooFinance from 'jsr:@gadicc/yahoo-finance2@4.0.5'
 import { cleanupLooksRight, GLOBAL, marketQuoteOf, MENTION_DAYS, QUOTE_BATCH, toYahoo, trackedTickers, US_INDICES, US_YIELDS, usQuoteOf, type UsQuote } from './us.ts'
 
 const INGEST_SECRET = Deno.env.get('INGEST_SECRET')!
+// ECOS's public "sample" key until there's a registered one (12-01: sign-up unavailable). It returns at most 10 rows
+// per call, which is all the base rate needs (10 days asked).
+const ECOS_KEY = Deno.env.get('ECOS_API_KEY') || 'sample'
 const supabase = createClient(
   Deno.env.get('SUPABASE_URL')!,
   Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
@@ -41,6 +45,24 @@ const chart = (token: string, div: string, code: string) =>
     FID_INPUT_DATE_2: ymd(Date.now()),
     FID_PERIOD_DIV_CODE: 'D',
   })
+/** The BOK base rate over the last 10 days from ECOS (parse.ts parseEcosBaseRate). Errors never show the key. */
+async function ecosBaseRate(): Promise<Quote> {
+  const url = `https://ecos.bok.or.kr/api/StatisticSearch/${ECOS_KEY}/json/kr/1/10/722Y001/D/` +
+    `${ymd(Date.now() - 9 * 86400_000)}/${ymd(Date.now())}/0101000`
+  try {
+    const res = await fetchRetry(url, {}, { label: 'ecos.bok.or.kr', retry5xx: true })
+    if (!res.ok) throw new Error(`ECOS: HTTP ${res.status}`)
+    const body = await res.json()
+    // ECOS answers errors and "no data" as 200 with RESULT { CODE, MESSAGE }
+    if (body?.RESULT) throw new Error(`ECOS ${body.RESULT.CODE}: ${body.RESULT.MESSAGE}`)
+    const q = parseEcosBaseRate(body)
+    if (!q) throw new Error('ECOS: no base rate in the last 10 days')
+    return q
+  } catch (e) {
+    throw new Error((e as Error).message.replaceAll(ECOS_KEY, '<key>'))
+  }
+}
+
 const index = (token: string, code: string) =>
   kisGet(token, '/uapi/domestic-stock/v1/quotations/inquire-index-price', 'FHPUP02100000', {
     FID_COND_MRKT_DIV_CODE: 'U',
@@ -86,7 +108,7 @@ Deno.serve(monitored(jobOf, supabase, async (req) => {
 }))
 
 /**
- * The KIS sets: `live` (KRW/USD, and KOSPI/KOSDAQ in session on a trading day) or `bonds` (국고채, at 18:30). One
+ * The KIS sets: `live` (KRW/USD, and KOSPI/KOSDAQ in session on a trading day) or `bonds` (국고채 at 18:30, and the BOK base rate from ECOS). One
  * symbol failing doesn't stop the others; a rejected token does (thrown, so withKisToken can replace it).
  */
 async function kisSet(set: string, token: string) {
@@ -139,6 +161,8 @@ async function kisSet(set: string, token: string) {
         else skipped.push(why)
       }
     }
+    // Not KIS, and dated ~2 days back by design, so outside the today check above
+    await one(BOK_BASE.symbol, ecosBaseRate)
   }
   return { quotes, errors, skipped }
 }

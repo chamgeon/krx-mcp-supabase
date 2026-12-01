@@ -40,7 +40,7 @@ news for why a stock moved.
 | `get_stock_history(code, days)` | Recent daily OHLCV rows for one stock |
 | `find_stock(name)` | 종목명 → 종목코드 |
 | `check_available_dates(date?)` | Without a date: total, first and last trading day. With a date: whether it has data (final or provisional), or the nearest trading days around it |
-| `get_market_overview()` | Latest KOSPI / KOSDAQ, US indices (S&P 500, Dow, Nasdaq, Russell 2000, SOX, VIX), 원/달러, 국고채 1–30년 and US Treasury yields, gold / silver futures and Bitcoin, each with its previous close and change, value date and fetch time (no history) |
+| `get_market_overview()` | Latest KOSPI / KOSDAQ, US indices (S&P 500, Dow, Nasdaq, Russell 2000, SOX, VIX), 원/달러, the BOK base rate, 국고채 1–30년 and US Treasury yields, gold / silver futures and Bitcoin, each with its previous close and change, value date and fetch time (no history) |
 | `get_us_quote(tickers)` | Latest stored quote of up to 20 US stocks / ETFs (price, change, day range, volume, market cap, Yahoo's delay); only tickers mentioned in Telegram/X posts in the last 90 days plus fixed ETFs are tracked |
 | `add_telegram_channel(channel)` | Starts collecting a public Telegram channel (needs a `t.me/s/<name>` preview), returns the latest posts after one page, and backfills ~30 days in the background (feed/search note a channel that is still filling) |
 | `list_telegram_channels()` | Collected channels with post counts, latest post and poll status |
@@ -142,6 +142,9 @@ supabase secrets set \
   INGEST_SECRET=<random string 1> \
   MCP_ACCESS_KEY=<random string 2>
 ```
+
+Optional: `ECOS_API_KEY` (Bank of Korea ECOS, for the base rate). Without it, market-ingest uses ECOS's public `sample`
+key, which returns up to 10 rows per call: enough for the base rate.
 
 `ALLOWED_USERS` (who may log in) is set after the first login; see [Login](#7-login-oauth).
 

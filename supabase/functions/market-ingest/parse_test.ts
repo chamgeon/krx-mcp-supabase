@@ -4,7 +4,7 @@
 // Run from the repo root: deno task test
 
 import { assertEquals } from 'jsr:@std/assert@1.0.19'
-import { BONDS, chartDate, FX, inIndexHours, INDICES, parseChart, parseIndex } from './parse.ts'
+import { BONDS, chartDate, FX, inIndexHours, INDICES, parseChart, parseEcosBaseRate, parseIndex } from './parse.ts'
 
 const FILE = new URL('./fixtures/kis_market_20261126_1311.json', import.meta.url)
 const HAVE = (() => {
@@ -75,4 +75,32 @@ Deno.test('values are rounded to the unit: KIS float noise ("1344.2999") is drop
 Deno.test('index hours: 09:00–15:40 KST', () => {
   const kst = (hm: string) => new Date(`2026-11-27T${hm}:00+09:00`)
   assertEquals(['08:59', '09:00', '15:40', '15:41', '23:00'].map((t) => inIndexHours(kst(t))), [false, true, true, false, false])
+})
+
+// ECOS StatisticSearch rows as ECOS sends them (shape of the 12-01 answer, trimmed)
+const ecosRow = (time: string, value: string) => ({
+  STAT_CODE: '722Y001', ITEM_CODE1: '0101000', ITEM_NAME1: '한국은행 기준금리', UNIT_NAME: '연%', TIME: time, DATA_VALUE: value,
+})
+
+Deno.test('BOK base rate from ECOS: newest day, the day before as prev_close, any row order', () => {
+  const body = { StatisticSearch: { list_total_count: 4, row: [
+    ecosRow('20261126', '3.25'), ecosRow('20261124', '3'), ecosRow('20261125', '3'), ecosRow('20261127', '3.25'),
+  ] } }
+  assertEquals(parseEcosBaseRate(body), {
+    symbol: 'KRBASE', kind: 'rate', name: '한국은행 기준금리', price: 3.25, prev_close: 3.25, unit: '%',
+    value_date: '2026-11-27', source: 'ecos',
+  })
+  // The day a change takes effect: prev_close is the old rate
+  const hike = { StatisticSearch: { row: [ecosRow('20261125', '3'), ecosRow('20261126', '3.25')] } }
+  assertEquals([parseEcosBaseRate(hike)!.price, parseEcosBaseRate(hike)!.prev_close], [3.25, 3])
+})
+
+Deno.test('BOK base rate: one row has no prev_close; blanks, bad dates and errors give null', () => {
+  assertEquals(parseEcosBaseRate({ StatisticSearch: { row: [ecosRow('20261129', '3.25')] } })!.prev_close, null)
+  // A blank value is skipped, not read as 0
+  const blank = { StatisticSearch: { row: [ecosRow('20261128', '3.25'), ecosRow('20261129', '')] } }
+  assertEquals([parseEcosBaseRate(blank)!.value_date, parseEcosBaseRate(blank)!.price], ['2026-11-28', 3.25])
+  assertEquals(parseEcosBaseRate({ StatisticSearch: { row: [ecosRow('202611', '3')] } }), null) // monthly TIME
+  assertEquals(parseEcosBaseRate({ RESULT: { CODE: 'INFO-200', MESSAGE: '해당하는 데이터가 없습니다.' } }), null)
+  assertEquals(parseEcosBaseRate(null), null)
 })

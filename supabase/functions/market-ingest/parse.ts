@@ -11,7 +11,7 @@ export type Quote = {
   prev_close: number | null
   unit: 'pt' | 'KRW' | '%' | 'USD'
   value_date: string // YYYY-MM-DD, the trading day the value belongs to
-  source: 'kis' | 'yahoo'
+  source: 'kis' | 'yahoo' | 'ecos'
 }
 
 type Spec = { symbol: string; code: string; name: string }
@@ -87,4 +87,27 @@ export function inIndexHours(t: Date): boolean {
   const kst = new Date(t.getTime() + 9 * 3600_000)
   const min = kst.getUTCHours() * 60 + kst.getUTCMinutes()
   return min >= 9 * 60 && min <= 15 * 60 + 40
+}
+
+// BOK base rate from the Bank of Korea's ECOS (table 722Y001, item 0101000, daily series): one row per calendar day,
+// weekends included, about 2 days behind (12-01: newest row 11-29). It only moves at the 8 rate meetings a year.
+export const BOK_BASE = { symbol: 'KRBASE', name: '한국은행 기준금리' }
+
+/**
+ * An ECOS StatisticSearch answer for the base rate → the newest day's rate, with the day before as prev_close (the
+ * same meaning as other rows: change_bp is non-zero only on the day a change takes effect). null if no usable row.
+ */
+export function parseEcosBaseRate(body: Body): Quote | null {
+  const rows: Body[] = Array.isArray(body?.StatisticSearch?.row) ? body.StatisticSearch.row : []
+  const days = rows
+    .map((r) => ({ day: String(r?.TIME ?? ''), value: num(r?.DATA_VALUE) }))
+    .filter((r): r is { day: string; value: number } => /^\d{8}$/.test(r.day) && r.value != null)
+    .sort((a, b) => a.day.localeCompare(b.day))
+  const last = days.at(-1)
+  if (!last) return null
+  const prev = days.at(-2)
+  return {
+    symbol: BOK_BASE.symbol, kind: 'rate', name: BOK_BASE.name, price: round(last.value, '%')!,
+    prev_close: prev ? round(prev.value, '%') : null, unit: '%', value_date: isoDate(last.day), source: 'ecos',
+  }
 }

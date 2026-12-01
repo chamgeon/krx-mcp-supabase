@@ -708,7 +708,7 @@ const handler = createMcpHandler((ctx) => {
   server.registerTool(
     'get_market_overview',
     {
-      title: '시장 지표 (한국·미국 지수, 환율, 국채 금리, 금·은·비트코인)',
+      title: '시장 지표 (한국·미국 지수, 환율, 기준금리·국채 금리, 금·은·비트코인)',
       description:
         'Latest market indicators, one value each (no history). Korea (KIS): KOSPI and KOSDAQ (real time during the ' +
         '09:00–15:30 KST session, refreshed every 5 minutes), 원/달러 KRW per USD (real time 09:00–02:00 KST, every 5 ' +
@@ -719,7 +719,8 @@ const handler = createMcpHandler((ctx) => {
         'every 10 minutes around the clock (Yahoo Finance). ' +
         'Each row has the value, the previous close, the change (index points or won; basis points for yields), ' +
         'value_date (the trading day the value belongs to, in that market\'s time zone) and as_of (when it was fetched). ' +
-        'The BOK base rate isn\'t collected.',
+        'BOK base rate (Bank of Korea ECOS, daily series, fetched at 18:30 KST; ECOS runs about 2 days behind, so ' +
+        'value_date can trail a rate decision by a day or two).',
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true },
     },
@@ -728,7 +729,7 @@ const handler = createMcpHandler((ctx) => {
         .select('symbol, kind, name, price, prev_close, unit, value_date, source, fetched_at'))
       if (error) throw new Error(error.message)
       const order = [
-        'KOSPI', 'KOSDAQ', 'SPX', 'DJI', 'IXIC', 'RUT', 'SOX', 'VIX', 'USDKRW',
+        'KOSPI', 'KOSDAQ', 'SPX', 'DJI', 'IXIC', 'RUT', 'SOX', 'VIX', 'USDKRW', 'KRBASE',
         'KR1Y', 'KR3Y', 'KR5Y', 'KR10Y', 'KR20Y', 'KR30Y', 'US13W', 'US5Y', 'US10Y', 'US30Y', 'GOLD', 'SILVER', 'BTC',
       ]
       const rows = (data ?? []).sort((a, b) => (order.indexOf(a.symbol) + 1 || 99) - (order.indexOf(b.symbol) + 1 || 99))
@@ -758,7 +759,8 @@ const handler = createMcpHandler((ctx) => {
         kr_indices: rows.filter((r) => r.kind === 'index' && !us(r)).map(row),
         us_indices: rows.filter((r) => r.kind === 'index' && us(r)).map(row),
         fx: rows.filter((r) => r.kind === 'fx').map(row),
-        kr_government_bonds: rows.filter((r) => r.kind === 'rate' && !us(r)).map(row),
+        bok_base_rate: rows.filter((r) => r.source === 'ecos').map(row),
+        kr_government_bonds: rows.filter((r) => r.kind === 'rate' && r.source === 'kis').map(row),
         us_treasury_yields: rows.filter((r) => r.kind === 'rate' && us(r)).map(row),
         commodities: rows.filter((r) => r.kind === 'commodity').map(row),
         crypto: rows.filter((r) => r.kind === 'crypto').map(row),
