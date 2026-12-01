@@ -41,7 +41,7 @@ import {
   idsFrom,
   needsDbRegion,
   responseHeaders,
-  rpcSummary,
+  rpcLine,
   shouldForward,
 } from './forward.ts'
 import {
@@ -911,10 +911,10 @@ async function handleHere(req: Request): Promise<Response> {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
 }
 
-// One log line per forwarded request: its method (and tool), never the arguments. The function log carries the
-// request id, so a forwarded request with no tool_calls row (rejected arguments, another method) can be identified.
+// One log line per forwarded request: its request id and method (and tool), never the arguments, so a forwarded
+// request with no tool_calls row (rejected arguments, another method) can be identified (forward.ts, rpcLine).
 function logRpc(req: Request) {
-  const p = req.text().then((t) => console.log(`rpc ${rpcSummary(t) ?? 'not json-rpc'}`)).catch(() => {})
+  const p = req.text().then((t) => console.log(rpcLine(req.headers, t))).catch(() => {})
   if (typeof EdgeRuntime !== 'undefined') EdgeRuntime.waitUntil(p)
 }
 

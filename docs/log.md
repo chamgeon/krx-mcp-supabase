@@ -271,13 +271,36 @@ What was done and why. Oldest first; new entries go at the bottom.
 - `docs/network.pdf` rewritten (source `docs/network.html`): each stage from gateway to answer, and the number that
   shows it.
 
+## 2026-12-01 — Call ids checked; rpc lines carry their request id
+- Ids work: all 164 calls since the 11-30 09:00 UTC deploy have the four ids, all found in the gateway log; cold/warm
+  from boot events is right (the boot line's request_id is the request that started the worker).
+- But the function log stamps every line a worker writes with its first request's id (one worker's 8 `rpc` lines all
+  carried the boot request's), so report section 4 named the wrong method. `rpc` lines are now
+  `rpc <request id> <method> [tool]`; the report reads the id from the text and skips older lines.
+- First 21 h (p50, ms): Mumbai upstream 710 cold vs 128 warm; landing in us-east-1 1,315 cold vs 709 warm.
+  Forwarded non-tool methods (`subscriptions/listen` about every 2.5 min in bursts, `server/discover`) each started
+  a Mumbai worker.
+
 ## Open
-- Cold calls: `deno task cold-report` once calls carry ids, before deciding keep-warm ping vs. moving to `us-east-1`.
-  The 615 forwarded requests without a row: section 4 of the report (rpc lines).
-- Cold calls (+2.2–3.5 s each end to end in the 11-18 bench): keep-warm ping vs. moving the project to `us-east-1`. A ping keeps workers
-  alive but probably not the DB connection (a 60 s pause already pays ~400–600 ms). Also `screen_stocks`' cold SQL
-  (1.3–1.9 s vs ~0.25 s warm): `explain (analyze, buffers)` after idle. PERF-1 / PERF-6 need re-measuring with warm
-  and after-idle calls apart (`deno task bench --region us-east-1`, after 15:30).
+- Cold calls, first: a new worker's own first-request work. A cold Mumbai worker costs ~+540 ms (upstream p50 664 vs
+  123 ms), of which the logged boot is ~110 ms, so trimming imports alone can't do much (except lazy imports on the
+  landing copy, which only forwards). The rest: pre-boot (platform), the token check (`createRemoteJWKSet` fetches
+  the auth keys on a new worker's first request; cost not measured) and the first PostgREST connection.
+  After a few days of calls with ids (from 11-30 09:00 UTC): `deno task cold-report --hours 96`, then
+  1. time the token check and log it with the `rpc` line;
+  2. compare the first query step in `timings`, cold vs warm;
+  3. if they dominate: keys held in the worker (no fetch), and a trivial query started on arrival in parallel with
+     the token check.
+  Also: the 615 forwarded requests without a `tool_calls` row (report section 4, `rpc` lines; correct only for
+  requests after the 12-01 deploy). Likely candidates: `subscriptions/listen`, `server/discover`; if so, answer them
+  on the landing copy (`LOCAL_METHODS`) and save a hop and a Mumbai cold start each.
+- Cold calls, set aside (revisit only if the above falls short): a keep-warm ping is unlikely to hold. Workers are
+  short-lived even under steady traffic (11-23 → 11-30: p50 2 requests each, none served requests over more than 74 s),
+  a live worker doesn't mean the next call reaches it, it must cover two regions, and cold calls are mostly the
+  unattended routine. Moving to `us-east-1` removes the hop and the landing worker; weigh it by report section 2's
+  "landing − Mumbai" once there's data.
+- Also `screen_stocks`' cold SQL (1.3–1.9 s vs ~0.25 s warm): `explain (analyze, buffers)` after idle. PERF-1 / PERF-6
+  need re-measuring with warm and after-idle calls apart (`deno task bench --region us-east-1`, after 15:30).
 - Load benchmark (`bench:load`, not built): latency and errors at 1 → 50 concurrent calls, read-only tools, operator
   key, short runs.
 - After the 11-30 18:00 report: the oldest `live_prices` day should be 11-20 (11-19 is kept until then: 10 days).

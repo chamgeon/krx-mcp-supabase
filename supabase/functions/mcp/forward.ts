@@ -177,6 +177,15 @@ export function rpcSummary(text: string): string | null {
 }
 
 /**
+ * The function log line for a forwarded request: `rpc <request id> <summary>` ("-" when there's no id, as locally).
+ * The id is in the text because the function log's own request_id is the worker's first request for every line the
+ * worker writes (seen 12-01: a worker's 8 rpc lines all carried its boot request's id), so it can't name the request.
+ */
+export function rpcLine(headers: Headers, text: string): string {
+  return `rpc ${idsFrom(headers, undefined).requestId ?? '-'} ${rpcSummary(text) ?? 'not json-rpc'}`
+}
+
+/**
  * Response headers to pass back. fetch() already decoded the body, so the encoding and length headers no longer
  * describe it: passing them on would make clients decode twice or cut the stream short.
  */

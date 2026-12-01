@@ -129,10 +129,12 @@ for (const e of edge) {
   const rid = attr(e, 'request_id')
   if (rid) edgeOf.set(rid, e)
 }
+// request id → method. The id comes from the line's text (`rpc <id> <summary>`, from 12-01): the log's own request_id
+// is the worker's first request for every line it writes. Older lines (`rpc <summary>`) can't be matched and are skipped.
 const rpcOf = new Map<string, string>()
 for (const r of rpcLines) {
-  const rid = attr(r, 'request_id')
-  if (rid && r.event_message.startsWith('rpc ')) rpcOf.set(rid, r.event_message.slice(4).trim())
+  const m = r.event_message.trim().match(/^rpc ([0-9a-f]{8}-[0-9a-f-]{27}) (.+)$/)
+  if (m) rpcOf.set(m[1], m[2])
 }
 
 console.log(`${FUNCTION}: ${iso(from)} → ${iso(to)} (${hours} h). Milliseconds, p50 / p95.\n`)

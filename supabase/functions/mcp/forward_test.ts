@@ -12,6 +12,7 @@ import {
   LANDED_REQUEST_ID_HEADER,
   needsDbRegion,
   REQUEST_ID_HEADER,
+  rpcLine,
   rpcSummary,
   FORWARD_MS_HEADER,
   FORWARDED_HEADER,
@@ -195,4 +196,11 @@ Deno.test('rpcSummary: method and tool name only, never the arguments', () => {
   assertEquals(rpcSummary(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} })), 'response')
   assertEquals(rpcSummary('not json'), null)
   assertEquals(rpcSummary('[]'), null)
+})
+
+Deno.test('rpcLine: the request id from the header, then the summary', () => {
+  const call = { ...rpc('tools/call'), params: { name: 'get_daily_movers', arguments: { date: '2026-11-30' } } }
+  const h = new Headers({ [REQUEST_ID_HEADER]: '01a22fee-c637-7f10-9c9e-d64309c4c2c8' })
+  assertEquals(rpcLine(h, JSON.stringify(call)), 'rpc 01a22fee-c637-7f10-9c9e-d64309c4c2c8 tools/call get_daily_movers')
+  assertEquals(rpcLine(new Headers(), 'not json'), 'rpc - not json-rpc')
 })
