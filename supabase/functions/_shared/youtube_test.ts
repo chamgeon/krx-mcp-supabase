@@ -3,7 +3,7 @@
 
 import { assert, assertEquals, assertRejects } from 'jsr:@std/assert@1.0.19'
 import {
-  alertingFailures, BACKFILL_VIDEOS, clock, fetchFeed, FEED_ATTEMPTS, entriesToStore, type FeedEntry, GIVE_UP_AFTER_MS, outcomeOf, parseFeed, resolveChannel, RETRY_MINUTES,
+  alertingFailures, BACKFILL_VIDEOS, clock, fetchFeed, FEED_ATTEMPTS, entriesToStore, type FeedEntry, GIVE_UP_AFTER_MS, guessLanguage, outcomeOf, parseFeed, resolveChannel, RETRY_MINUTES,
   type Segment, transcriptMatches, transcriptPart,
 } from './youtube.ts'
 import { NetworkError } from './net.ts'
@@ -100,6 +100,15 @@ Deno.test('fetchFeed: a 5xx or network error is tried again, up to FEED_ATTEMPTS
   s = scripted([404])
   await assertRejects(() => fetchFeed('UCx', s.fetcher, 0), Error, 'feed UCx: HTTP 404')
   assertEquals(s.calls.n, 1)
+})
+
+Deno.test('guessLanguage: Hangul titles ko, kana ja, others en; an empty feed stays ko', () => {
+  const feed = (title: string | null, titles: string[]) => ({ title, entries: titles.map((t) => ({ title: t } as FeedEntry)) })
+  assertEquals(guessLanguage(parseFeed(FEED)), 'ko')
+  assertEquals(guessLanguage(feed('CNN', ['Nvidia lawyer contradicted CEO', 'Trump’s AI low', '한국 특파원 리포트'])), 'en')
+  assertEquals(guessLanguage(feed('Some Channel', ['오늘의 시황', '미 증시 마감', 'FOMC live'])), 'ko')
+  assertEquals(guessLanguage(feed('テレ東BIZ', ['日経平均が反発', 'NY市場ニュース'])), 'ja')
+  assertEquals(guessLanguage(feed(null, [])), 'ko')
 })
 
 Deno.test('alertingFailures: only channels that are now failing (FAILING_AFTER bad polls in a row) alert', () => {

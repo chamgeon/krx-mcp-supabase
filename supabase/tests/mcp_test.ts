@@ -10,7 +10,7 @@
 // gets a past date (no live quote), seeded channels are never stale, and add_telegram_channel is only called with an
 // invalid name.
 
-import { assert, assertEquals, assertStringIncludes } from 'jsr:@std/assert@1.0.19'
+import { assert, assertEquals, assertRejects, assertStringIncludes } from 'jsr:@std/assert@1.0.19'
 import { Client, StreamableHTTPClientTransport } from 'npm:@modelcontextprotocol/client@2.4.0'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 
@@ -729,6 +729,20 @@ test('list_youtube_channels: every collected channel with transcript and waiting
     const t = rows.find((c: Json) => c.channel_id === YT)
     assertEquals([t.channel, t.videos_with_transcript, t.waiting_for_transcript, t.active], ['테스트 유튜브', 1, 1, true])
     assertEquals(t.link, `https://www.youtube.com/channel/${YT}`)
+    assertEquals(t.transcript_language, 'ko')
+  })
+})
+
+test('add_youtube_channel: a language for a collected channel replaces its own and retries its waiting videos now', async () => {
+  await withYoutube(async () => {
+    const later = new Date(Date.now() + 3600_000).toISOString()
+    await admin.from('youtube_videos').update({ next_attempt_at: later }).eq('video_id', 'ytMcpTest02')
+    const r = await call('add_youtube_channel', { channel: YT, language: 'en' })
+    assertEquals([r.status, r.transcript_language], ['already collected; transcript language changed to en', 'en'])
+    const { data } = await admin.from('youtube_videos').select('next_attempt_at').eq('video_id', 'ytMcpTest02').single()
+    assert(Date.parse(data!.next_attempt_at) <= Date.now())
+    assertEquals((await call('add_youtube_channel', { channel: YT, language: 'en' })).status, 'already collected')
+    await assertRejects(() => call('add_youtube_channel', { channel: YT, language: 'English' }), Error, 'language')
   })
 })
 

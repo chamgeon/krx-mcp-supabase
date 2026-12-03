@@ -651,10 +651,12 @@ export function registerTelegramTools(server: McpServer, supabase: SupabaseClien
   server.registerTool(
     'list_telegram_events',
     {
-      title: '텔레그램 이벤트 목록',
+      title: '텔레그램 이벤트 목록 (베타)',
       description:
-        'Events that Telegram posts are tagged with (chosen by the operator, e.g. a company\'s IPO), with what each covers ' +
-        'and how many posts are tagged. Pass an id as `event` to get_telegram_feed or search_telegram.',
+        'Beta: events that Telegram and X posts are tagged with (chosen by the operator, e.g. a company\'s IPO), with what ' +
+        'each covers and how many posts are tagged. Tagging is automatic, so a post can be missed or mis-tagged and the ' +
+        'counts are approximate; say so when the answer depends on them. Pass an id as `event` to get_telegram_feed, ' +
+        'search_telegram or get_x_feed.',
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true },
     },

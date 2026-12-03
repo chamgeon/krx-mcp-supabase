@@ -65,6 +65,20 @@ export function parseFeed(xml: string): Feed {
   return { title: tag(head, 'title'), entries }
 }
 
+/**
+ * The transcript language to ask for, guessed from the channel's title and newest video titles (the feed carries no
+ * language): Korean when most titles have Hangul, Japanese when most have kana, else English. A channel in another
+ * language is given one explicitly (add_youtube_channel's language).
+ */
+export function guessLanguage(feed: Feed): string {
+  const titles = [feed.title ?? '', ...feed.entries.slice(0, 10).map((e) => e.title)].filter(Boolean)
+  if (!titles.length) return 'ko'
+  const share = (re: RegExp) => titles.filter((t) => re.test(t)).length / titles.length
+  if (share(/\p{Script=Hangul}/u) >= 0.5) return 'ko'
+  if (share(/[\p{Script=Hiragana}\p{Script=Katakana}]/u) >= 0.5) return 'ja'
+  return 'en'
+}
+
 export async function fetchFeed(channelId: string, fetcher: typeof fetch = fetch, retryMs = FEED_RETRY_MS): Promise<Feed> {
   const res = await fetchRetry(feedUrl(channelId), { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; kr-stock-mcp/1.0)' } }, {
     attempts: FEED_ATTEMPTS,

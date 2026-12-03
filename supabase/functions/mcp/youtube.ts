@@ -4,7 +4,7 @@
 import type { McpServer } from 'npm:@modelcontextprotocol/server@2.4.0'
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { z } from 'npm:zod@4.6.7'
-import { clock, fetchFeed, pollChannel, resolveChannel, type Segment, transcriptMatches, transcriptPart } from '../_shared/youtube.ts'
+import { clock, fetchFeed, guessLanguage, pollChannel, resolveChannel, type Segment, transcriptMatches, transcriptPart } from '../_shared/youtube.ts'
 import { step } from './timing.ts'
 
 // Cap on collected channels: every new video costs a transcript (~$0.003), so adding channels can't run up the bill
@@ -69,25 +69,41 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
   }
 
   // Makes sure a channel is collected: a new one is checked (its feed), saved and polled now (its newest 5 videos;
-  // transcripts follow within minutes, from youtube-ingest).
-  async function ensureChannel(input: string): Promise<{ ok: true; id: string; status: string; new_videos?: number } | { ok: false; error: string }> {
+  // transcripts follow within minutes, from youtube-ingest). Its transcript language is the one given, else guessed
+  // from its titles; a language given for a collected channel replaces its own, and its waiting videos are retried now.
+  async function ensureChannel(input: string, language?: string): Promise<
+    { ok: true; id: string; status: string; new_videos?: number } | { ok: false; error: string }
+  > {
     const f = await findChannel(input)
     if ('error' in f) return { ok: false, error: f.error }
     if (f.collected) {
       await step('yt_reactivate', supabase.from('youtube_channels').update({ active: true }).eq('channel_id', f.id).eq('active', false))
+      if (language) {
+        const { data: changed, error } = await step('yt_language', supabase.from('youtube_channels').update({ language })
+          .eq('channel_id', f.id).neq('language', language).select('channel_id'))
+        if (error) throw new Error(error.message)
+        if (changed?.length) {
+          const { error: e2 } = await step('yt_requeue', supabase.from('youtube_videos').update({ next_attempt_at: new Date().toISOString() })
+            .eq('channel_id', f.id).eq('transcript_status', 'pending'))
+          if (e2) throw new Error(e2.message)
+          return { ok: true, id: f.id, status: `already collected; transcript language changed to ${language}` }
+        }
+      }
       return { ok: true, id: f.id, status: 'already collected' }
     }
     const { count } = await step('yt_channel_count', supabase.from('youtube_channels').select('*', { count: 'exact', head: true }).eq('active', true))
     if ((count ?? 0) >= MAX_YT_CHANNELS) {
       return { ok: false, error: `the collection limit (${MAX_YT_CHANNELS} YouTube channels) is reached; ask the operator to raise it` }
     }
-    let title: string | null
+    let feed: Awaited<ReturnType<typeof fetchFeed>>
     try {
-      title = (await step('yt_feed', fetchFeed(f.id))).title
+      feed = await step('yt_feed', fetchFeed(f.id))
     } catch (e) {
       return { ok: false, error: `no public feed for ${f.id}: ${(e as Error).message}` }
     }
-    const { error } = await step('yt_channel_insert', supabase.from('youtube_channels').insert({ channel_id: f.id, title, added_by: userId }))
+    const { error } = await step('yt_channel_insert', supabase.from('youtube_channels').insert({
+      channel_id: f.id, title: feed.title, language: language ?? guessLanguage(feed), added_by: userId,
+    }))
     if (error) throw new Error(error.message)
     const poll = await step('yt_poll', pollChannel(supabase, f.id))
     if (!poll.ok) return { ok: false, error: poll.error ?? 'poll failed' }
@@ -111,7 +127,7 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
 
   // Collected channels (all, or these ids) with their video counts: videos with a transcript, and still waiting
   async function channelRows(ids: string[] | null, withPollState: boolean) {
-    let cq = supabase.from('youtube_channels').select('channel_id, title, active, last_polled_at, last_error').order('title')
+    let cq = supabase.from('youtube_channels').select('channel_id, title, language, active, last_polled_at, last_error').order('title')
     let vq = supabase.from('youtube_videos').select('channel_id, published_at, transcript_status')
     if (ids) {
       cq = cq.in('channel_id', ids)
@@ -134,6 +150,7 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
         channel: c.title,
         channel_id: c.channel_id,
         link: channelLink(c.channel_id),
+        transcript_language: c.language,
         videos_with_transcript: s?.transcripts ?? 0,
         ...(s?.waiting ? { waiting_for_transcript: s.waiting } : {}),
         last_video: s?.last ? kst(s.last) : null,
@@ -155,21 +172,28 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
       title: '유튜브 채널 추가',
       description:
         'Starts collecting a YouTube channel for everyone on this deployment (its newest 5 videos now, then every new ' +
-        'upload) and follows it for the current user. Transcripts (Korean by default) arrive within about 10 minutes ' +
-        'of a video being stored, once YouTube has captions for it. Accepts an @handle, a channel link, or a UC… id.',
-      inputSchema: z.object({ channel: z.string().min(1).describe('@handle, https://www.youtube.com/@handle, or a UC… channel id') }),
+        'upload) and follows it for the current user. Transcripts arrive within about 10 minutes of a video being ' +
+        'stored, once YouTube has captions for it, in the channel\'s language: guessed from its titles (Korean, ' +
+        'Japanese, else English) unless given. Pass language for a channel in another language, or to correct a ' +
+        'collected channel whose transcripts never arrive. Accepts an @handle, a channel link, or a UC… id.',
+      inputSchema: z.object({
+        channel: z.string().min(1).describe('@handle, https://www.youtube.com/@handle, or a UC… channel id'),
+        language: z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/).optional()
+          .describe('the language the channel speaks, as an ISO 639-1 code (ko, en, ja, zh…); default: guessed'),
+      }),
     },
-    async ({ channel }) => {
-      const r = await ensureChannel(channel)
+    async ({ channel, language }) => {
+      const r = await ensureChannel(channel, language)
       if (!r.ok) return json({ channel, error: r.error })
       const followed = await step('yt_follow', follow([r.id]))
-      const { data: ch } = await step('yt_channel_row', supabase.from('youtube_channels').select('title').eq('channel_id', r.id).single())
+      const { data: ch } = await step('yt_channel_row', supabase.from('youtube_channels').select('title, language').eq('channel_id', r.id).single())
       const { data: vids } = await step('yt_latest', supabase.from('youtube_videos')
         .select('video_id, title, published_at, transcript_status').eq('channel_id', r.id).order('published_at', { ascending: false }).limit(5))
       return json({
         channel: ch?.title ?? null,
         channel_id: r.id,
         status: r.status,
+        transcript_language: ch?.language ?? null,
         ...(followed ? { followed_by_you: true } : { note: 'Collected for everyone on this deployment. Following is not available on this connection.' }),
         ...(r.status === 'added' ? { transcripts: 'fetched in the background within about 10 minutes' } : {}),
         latest_videos: (vids ?? []).map((v) => ({

@@ -242,6 +242,13 @@ What was done and why. Oldest first; new entries go at the bottom.
 - Phases 4–5 written up for PBs (Claude doc, 9 assumptions to test). Build Phase 4 only if PBs search by topic and
   retry or give up; if they search by stock name, Phase 5 starts on tags alone.
 
+## 2026-12-03 — YouTube: transcript language per channel
+- A user's CNN channel got 0 of 12 transcripts: every channel was added with the default `ko`, so Apify was asked
+  for Korean captions ("Available: en-US"). Set CNN to `en` in production.
+- `add_youtube_channel` now guesses the language from the feed's titles (mostly Hangul → ko, kana → ja, else en),
+  or takes `language`. Given for a collected channel, it replaces the channel's language and retries its waiting
+  videos now. `list_youtube_channels` shows `transcript_language`.
+
 ## Open
 - Cold calls: a cold Mumbai worker costs ~+540 ms, of which the boot is ~110 ms. After a few days of calls with ids,
   `deno task cold-report --hours 96`, then time the token check (it fetches the auth keys on a worker's first
