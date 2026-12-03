@@ -36,7 +36,10 @@
       }
     }
     * { box-sizing: border-box; }
-    html, body { height: 100%; }
+    /* min-height, not height: on a short window (e.g. an iPad's in-app login sheet) the page must grow and scroll,
+       not squeeze the card and clip the buttons */
+    html { height: 100%; }
+    body { min-height: 100%; }
     body {
       margin: 0; background: var(--bg); color: var(--text);
       font: 14px/20px Roboto, "Noto Sans KR", -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif;
@@ -45,7 +48,7 @@
     }
 
     .card {
-      position: relative; overflow: hidden; width: 100%; max-width: 1040px; min-height: 384px;
+      position: relative; overflow: hidden; width: 100%; max-width: 1040px; min-height: 384px; flex-shrink: 0;
       background: var(--surface); border-radius: 28px; padding: 36px;
       display: grid; grid-template-columns: 1fr 1fr; column-gap: 40px;
     }

@@ -101,7 +101,54 @@ to hold up).
   events). Tools: add, follow, list accounts, feed with tags and filters.
 - Details and numbers: log 2026-11-20.
 
-## Phase 4: Thesis tracking (design, 2026-11-20; not started)
+## Phase 4: Hybrid search (design, 2026-12-01; not started)
+
+**Why: hand-picked events don't scale.** Events (`telegram_events`) are added by the maintainer, and that has three
+problems:
+
+1. someone has to judge which events are worth tracking;
+2. adding or changing one means re-gating the related posts, sometimes every post since the event's start date;
+3. events users care about still go missing, because nobody thought to add them.
+
+Search at question time avoids all three: the person asking picks the topic, old posts are searched the same way as
+new ones (nothing is re-tagged), and an event nobody anticipated is found by describing it.
+
+**The logs agree.** Search today is substring-only (`ilike` per word, newest first, no ranking). Of 35
+`search_telegram` calls (2 users, 11-17 → 11-27), callers retried by hand across languages ("Hunterbrook" →
+"헌터브룩") and with related words ("한한령" → "한중"), and asked for concepts ("엔비디아 악재", "China chips" over
+Korean posts).
+
+**Shape.** Postgres stays the source of truth; embeddings are an index that can be rebuilt from it at any time.
+Two ranked lists merged by RRF:
+
+- **meaning:** `pgvector` (0.8.2, available) over chunk embeddings. At ~3,600 posts and 70 transcripts an exact scan
+  is fast enough; an ANN index only when volume asks for it.
+- **exact:** `pg_trgm` ranking (`word_similarity`) on the trigram indexes already there. It handles Hangul and
+  Korean word endings ("수주" scores 0.67 in "수주했다"), unlike a space-split BM25. PGroonga (3.2.5, available)
+  only if the recall test shows the exact side is the weak one.
+- Tickers and codes keep going through the gate's tags (SQL filters), not text matching.
+- Recency: the tools' `since` / `until` first; time decay only if results need it.
+
+**Chunks.** One per Telegram / X post (long digests: the gate's existing parts). YouTube: by time window with
+overlap, keeping the timestamps for links (also the start of gating transcripts, a Phase 5 gap).
+
+**Model.** Multilingual (Korean and English mixed, market jargon), callable from an Edge Function. Supabase's
+built-in `gte-small` is English-only: not usable. Candidates compared on the test set below, not on public
+benchmarks.
+
+### Steps
+
+1. **Test set first.** The logged `search_telegram` queries (from `tool_calls`), each with the posts that should
+   come back (LLM-drafted, checked by hand). The retry pairs above are the key cases. Record today's recall@k for
+   substring search. (The 2 events' 234 tagged posts are too few to be the test set; usable as extra cases.)
+2. **Embeddings:** a table of chunks (source, source id, chunk no., text span, model, vector), filled at ingest
+   after the gate, plus a one-off backfill. Changing the model = re-embedding, nothing else.
+3. **Search:** the RRF query as a SQL function; a `semantic` mode on the search tools or one cross-source tool
+   (decide with the test results). Substring search stays as it is: predictable, and used for exact names.
+4. **Measure:** recall@k against step 1, per model and with / without the exact side. Ship only if it beats
+   substring search on the retry cases.
+
+## Phase 5: Thesis tracking (design, 2026-11-20; revised 2026-12-01 to build on Phase 4; not started)
 
 **Roles.** This server stays a data source. It keeps theses and their review history (a memory the calling model
 doesn't have between chats) and answers "what's new for this thesis" with data. The judging is done by the LLM that
@@ -117,6 +164,11 @@ evidence, how to tell if it was right, and what has come in since.
 KR codes and US tickers, the same tags the gate writes on Telegram and X posts, so "new evidence for this thesis" is
 a query over tags already there, with no new search logic.
 
+**With Phase 4: a saved query per thesis.** A thesis can also carry its own saved search, run against new posts at
+each review. It acts as a private, user-defined event: no re-gating, no shared tag, and it reaches older posts
+without re-tagging them. To decide when building 5.1: whether `add_event` (shared, guarded, re-gates) is still
+needed next to it, or becomes optional.
+
 ### 1. Store theses and reviews (schema)
 
 - `theses`, one row per claim, as the caller writes it:
@@ -124,7 +176,7 @@ a query over tags already there, with no new search logic.
   - the evidence it started from (links to posts, videos, price rows);
   - verification conditions: what would confirm it, what would refute it, by when; measurable where possible (a
     price level, an earnings figure, an official statement);
-  - links: `events`, `stock_codes`, `us_tickers`;
+  - links: `events`, `stock_codes`, `us_tickers`, and a saved query (Phase 4);
   - status (`active`, `confirmed`, `refuted`, `expired`, `closed`) and confidence, both set by the caller;
   - owner (`user_id`): private to that user. No tool lists or reads another user's theses (as with followed
     channels); the operator's `?key=` connection has no user, so it can't add or read any.
@@ -147,8 +199,8 @@ a query over tags already there, with no new search logic.
     itself, see 20261119000001).
 - `list_theses`, `get_thesis` (the thesis and its review history).
 - `get_thesis_updates(thesis, since?)`: the data a review needs, since the last recorded review by default:
-  - gated market posts (Telegram, X) with its events, stocks or tickers;
-  - YouTube passages that mention them (transcript search, until transcripts are gated);
+  - gated market posts (Telegram, X) with its events, stocks or tickers, plus the posts its saved query finds;
+  - YouTube passages that match (hybrid search over transcript chunks);
   - KR price moves from `daily_prices` / `live_prices`;
   - **facts about its conditions**, computed, not judged: "close crossed 520 on 12-02", "deadline 12-18 passed".
   Size-capped like the feeds (64 KB), with links to everything.
@@ -179,8 +231,8 @@ No server-side digest: the caller reports to the user in its own channel (chat, 
 
 ### Order
 
-1. Phase 4.1: tables, `add_thesis`, `list_theses`, `get_thesis`, `record_thesis_review`, `add_event`. ~1 session.
-2. Phase 4.2: `get_thesis_updates` (evidence and condition facts), the `review_theses` prompt, and a check that a
+1. Phase 5.1: tables, `add_thesis`, `list_theses`, `get_thesis`, `record_thesis_review`, `add_event`. ~1 session.
+2. Phase 5.2: `get_thesis_updates` (evidence and condition facts), the `review_theses` prompt, and a check that a
    scheduled task in Claude (and ChatGPT) can run the review through the MCP. ~1 session.
 3. Then each gap on its own: YouTube gating, DART, US prices.
 
@@ -188,6 +240,42 @@ No server-side digest: the caller reports to the user in its own channel (chat, 
 
 1. Users add events through a tool (`add_event`, with the guards above); events stay shared.
 2. Theses and their reviews are private to their user.
+
+## Pending validation (2026-12-01)
+
+Kept, not scheduled. Both interpret data, which the first rule keeps off this server, and "knowledge graph and
+insight generation" was dropped once already (users didn't see the value). Each needs a check with users before it
+gets built, and builds on Phase 4.
+
+- **Event clustering:** group posts close in meaning and in time (Phase 4 embeddings), and a model names each group,
+  giving events nobody curated by hand, linked to the price moves around them. To validate: do users find the
+  groups useful, and are the names data (a label the caller can check against the posts) rather than a judgment.
+- **Compiled wiki:** pages per company / theme built from the posts, always marked as derived and citing every
+  source (the raw / derived split makes the difference visible to the caller). To validate: does it save the caller
+  work compared with searching, and can it stay current without a model rewriting pages on our side.
+- **US-listed ETF flows into Korean stocks (2026-12-02, a real user request):** a daily estimate of money moving
+  into or out of Korean stocks through US-listed ETFs, e.g. "금일 유출입가능금액 +406억원", for the ETFs holding
+  ~95% of that money, with the top inflow / outflow ETFs (IEMG +1,423억, DRAM −2,233억). Not yet clear how much the
+  user needs it, or **why**: ask before building, since the answer may allow a cheaper workaround.
+  - **Arithmetic:** per ETF and day, Δshares outstanding × NAV × Korea weight × USDKRW, summed. Booked on the KRX
+    session after the US day. Report the inputs (Δshares, NAV, weight and its as-of) beside the result, marked
+    as an estimate, so it stays data rather than insight.
+  - **Missing:** everything except USDKRW (`market_quotes`). `us_quotes` is latest-only, with none of these ETFs.
+  - **Sources:** (1) the list of ETFs, monthly: SEC N-PORT bulk data, holdings with ISIN `KR7…` summed per fund
+    and ranked (~60 days lagged, only for choosing the list; it also catches thematic funds like DRAM). (2) Daily
+    holdings, NAV and shares outstanding: each issuer's site (Rule 6c-11 requires daily holdings and NAV; most
+    also post shares outstanding): iShares CSV, SPDR xlsx, Vanguard JSON, Schwab, Dimensional, Avantis, First
+    Trust, Roundhill (formats from memory, to check). ~6–8 parsers. (3) Korea weight: match ISINs to KRX codes
+    (`KR7` + 6-digit code + `00` + check digit); map Samsung's London GDR by hand. Fallback NAV: Yahoo daily close.
+    Check: AUM change ≈ Δshares × NAV + price move, which catches stale shares outstanding.
+  - **Cost:** the issuer parsers, built once and then kept working as sites change. Yahoo's `sharesOutstanding`
+    for ETFs is often stale, so it isn't a substitute.
+  - **Gotchas:** VWO (FTSE Emerging) holds no Korea, while VEA / VXUS (FTSE Developed) do; pick ETFs by holdings,
+    not by fund family.
+  - **Questions for the user (they decide the scope):** is it the daily total or the per-ETF top lists? Used as a
+    signal for the next KRX session (then timing matters), or as background for explaining a move (then the
+    weekly picture, or a few big funds like IEMG / EWY / EEM, may do)? Daily, or only on big days? A daily total
+    could start from iShares alone (one parser) and add issuers only if users use it.
 
 ## Backlog (build only on user request)
 

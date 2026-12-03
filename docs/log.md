@@ -128,7 +128,7 @@ What was done and why. Oldest first; new entries go at the bottom.
 - **X:** `xquik/x-tweet-scraper` on Apify ($0.15 per 1,000 posts; X's API is pay-per-use). `x-ingest` every 5 min, one
   run for all accounts; tools add/list/follow and `get_x_feed` (≤ 64 KB). A failed run no longer moves
   `last_polled_at`. Bios and follower counts stored from the posts' author data. X posts gated like Telegram's.
-- **Thesis tracking designed** (plan.md → Phase 4): theses and reviews stored; the server serves "what's new" as data,
+- **Thesis tracking designed** (plan.md → Phase 5; Phase 4 until 12-01): theses and reviews stored; the server serves "what's new" as data,
   the calling LLM judges and records (`record_thesis_review`). No server-side model.
 
 ## 2026-11-21 — Telegram fetch timeouts
@@ -146,25 +146,15 @@ What was done and why. Oldest first; new entries go at the bottom.
   (`20261011000002_screen_stocks_volume.sql`).
 
 ## 2026-11-26 — Market data: `market_quotes`, `us_quotes`, `market-ingest`
-- One row per symbol, overwritten (`price` + `prev_close`; change is computed). KIS for Korean data only:
-  KOSPI/KOSDAQ (real time), KRW/USD (`FX@KRW`, real time, probed 13:08–13:11), 국고채 1–30년 (fetched at 18:30 for
-  the day's final value). Values rounded to the unit (KIS sends `1344.2999`).
-- US from Yahoo Finance via yahoo-finance2 (`jsr:@gadicc/yahoo-finance2@4.0.5`). **Why:** real index values for every
-  index wanted (KIS lacks the Dow and Russell 2000; Alpaca has no indices), yields, and any stock; one `quote()` call
-  takes 1,000 symbols. Unofficial and "personal use only". The first run from Supabase (Seoul) got all 651 tickers, no
-  429. Stated delays: S&P 500, Dow, Nasdaq, SOX real time; Russell, VIX, yields 15 min; stocks 15 (Nasdaq) or 20 (NYSE)
-  min; ETFs 0 or 15 (`us_quotes.delay_min`). Gold and silver only as COMEX front-month futures (no spot on Yahoo),
-  10 min delayed; Bitcoin real time.
-- Tracked US stocks: tickers mentioned in Telegram/X posts in the last 90 days that exist in `us_symbols` (639; Nasdaq
-  65% of mentions, NYSE 35%), plus fixed ETFs (`FIXED_ETFS` in `market-ingest/us.ts`). A ticker that drops out is
-  deleted. Gate mistakes that are real tickers come along (`ANT`).
-- Sets, each its own job in `ingest_runs` (own alert throttle): `live` (KRW/USD every 5 min 09:01–01:56 KST, plus
-  KOSPI/KOSDAQ 09:00–15:40), `bonds` (18:30), `us` (every 5 min 22:03–06:58 KST, US indices, yields, stocks), `global`
-  (gold, silver, Bitcoin every 10 min, every day). Cron jobs in `sql/cron.example.sql`.
-- MCP: `get_market_overview` (KR/US indices, FX, KR bonds, US yields, commodities, crypto) and `get_us_quote(tickers)`
-  (stored quotes only; `not_tracked` / `unknown` for the rest).
-- The daily report has a `Markets` line (each set expected on the days it runs) and a YouTube line (polls, new videos,
-  transcripts, videos waiting for captions). YouTube transcripts stay ungated: every channel is a market channel.
+- One row per symbol, overwritten (`price` + `prev_close`). KIS for Korea: KOSPI/KOSDAQ and KRW/USD (real time),
+  국고채 1–30년 (at 18:30, the day's final value).
+- US from Yahoo Finance (yahoo-finance2). **Why:** every index wanted (KIS lacks the Dow and Russell 2000, Alpaca has
+  no indices), yields and any stock, 1,000 symbols a call. Unofficial, personal use only. Delays per symbol in
+  `us_quotes.delay_min`; gold and silver only as COMEX futures.
+- Tracked US stocks: tickers mentioned in Telegram/X in the last 90 days (639) plus fixed ETFs.
+- Sets, each its own job: `live` (5 min, Seoul FX hours), `bonds` (18:30), `us` (5 min, US session), `global`
+  (10 min, always).
+- MCP: `get_market_overview`, `get_us_quote(tickers)`. The report gained Markets and YouTube lines.
 
 ## 2026-11-26 — Telegram chunks (built, not deployed)
 - Posts over 1,500 characters (10% of posts, half of all text) are split by `_shared/chunk.ts`, one item per chunk;
@@ -199,118 +189,66 @@ What was done and why. Oldest first; new entries go at the bottom.
   then, YouTube: 211 runs, 1 alert (07:57 UTC, channels already at 2 failures before the deploy), all channels at 0.
 
 ## 2026-11-30 — Audit group 1: shared upstream code, the report checks the schedule
-- Audit 11-28: 5 read-only agents (Sonnet, 435K tokens), one per pipeline and one for monitoring. No data lost; the
-  gaps are in what nobody would notice. Findings in `## Open` (groups 2–3).
-- Shared: `_shared/fetch.ts` (`fetchRetry`: timeout per try, network errors and optionally 5xx retried), `apify.ts`
-  (one actor call, 402 = out of credit), `deadline.ts`, `sources.ts` (failing after 3 bad polls in a row, then
-  hourly; Telegram and YouTube had their own copies). New timeouts: YouTube feed 5 s a try (none before), KIS 10 s
-  (none before).
-- Run budgets: youtube-ingest polls no channel after 25 s and starts transcripts only before 30 s; x-ingest does one
-  backfill per run, polls only before 30 s (an actor run takes up to 110 s), gate stops at 125 s.
-- A 401 with a wrong `x-ingest-secret` is a failed run and alerts (no header: still ignored). Before, a secret
-  mismatch would have stopped every job silently.
-- Report: runs vs each job's cron (`expectedRuns`; matched the real counts on 11-27/28/29 exactly), newest ok run for
-  all-day jobs, an X line and X gate, each source's newest item (Telegram 6 h, X 24 h, YouTube 72 h, US prices 16 h),
-  KIS snapshots vs 78 and its stock count vs KRX's, failures grouped by kind. The report is now a run itself
-  (`pipeline-report`, ok = sent), and its cleanups run first. Its first run shows "pipeline-report 0 of 1" once.
-- `market-ingest`'s mentioned-ticker paging orders by a unique key (`ts` had ties across the 1,000-row page).
-- The flaky `refreshUsSymbols` DB test: it assumed the seed was fresh; a day after `supabase start` it wasn't.
-- X's per-account cap per run 50 → 100 (~6 days of the busiest account; paid per post returned, so free unless used).
-  Each run records `items` returned and `capped` accounts; the report warns on a capped account (its oldest posts in a
-  long gap may be missing: the answer is newest first and the next poll starts after it). Not done: catching up.
-- `_shared` 14 → 9 modules: `net.ts` (errors, fetch, apify: calling upstreams), `ops.ts` (+ rows, deadline, sources:
-  what every run uses). `chunk.ts` stays shared (only Telegram uses it now; X and YouTube may later).
+- Audit 11-28 (5 read-only agents): no data lost; the gaps were in what nobody would notice. Fixes in groups 1–3.
+- `_shared` merged into `net.ts` (fetch with retries and timeouts, Apify) and `ops.ts` (runs, deadlines, source
+  health). New timeouts: YouTube feed 5 s, KIS 10 s (none before). Per-run time budgets for youtube- and x-ingest.
+- A wrong `x-ingest-secret` is now a failed run and alerts; before, a mismatch would have stopped every job silently.
+- Report: runs counted against each job's cron, each source's newest item, KIS snapshot and stock counts, failures
+  grouped by kind. The report is itself a recorded run, and its cleanups run first.
+- X's per-account cap per run 50 → 100 (free unless used); a capped account is flagged in the report.
 
 ## 2026-11-30 — Audit group 2
-- Deploy check: all 8 functions deployed 14:49–14:50 KST, the same code as commit `1c3c408` (33 files). First 15 min:
-  every finished run ok, no 401s, nothing deferred. Not seen yet: an X post gated with v6.
-- KRX: a day's first load that fails part-way is removed again (`krx-ingest/write.ts`), so it stays provisional and is
-  retried. A day far below its neighbours' stock count (`fullDays`, < 90% of the most) isn't final for the retries,
-  and kis-ingest takes its stock list from the latest full day.
-- KIS token: `withKisToken` replaces a rejected token (by one another function renewed, else a new one) and runs the
-  work once more; kis-ingest and market-ingest use it. Before, a rejected token failed every run until it expired.
-- Telegram: polls with no answer during an outage (`poll_stopped: unreachable`) don't count toward failing. One
-  channel that alone keeps getting no answer still does.
-- X: an empty answer doesn't move `last_polled_at` (`kept_since`): posts a quietly broken actor missed are asked for
-  again. Free while accounts are quiet (paid per post returned).
-- market-ingest: a failed KOSPI trading-day check no longer loses the FX quote; the `us_quotes` cleanup refuses to
-  remove more than 20% (or when < 90% of mentioned tickers are listed: `cleanup_skipped`; real removals were ≤ 12 of
-  ~690); a bond value not dated today isn't stored: skipped on a holiday, an error on a trading day (KOSPI's value
-  date says which).
-- Not done (decided): catching up an X account that hit the per-run cap; it's flagged in the report.
+- KRX: a first load that fails part-way is removed, so the day stays provisional and is retried. A day far below its
+  neighbours' stock count isn't final.
+- KIS token: a rejected token is replaced and the work run once more. Before, every run failed until it expired.
+- Telegram: no-answer polls during an outage don't count toward a channel failing.
+- X: an empty answer doesn't move `last_polled_at`, so posts a broken actor missed are asked for again.
+- market-ingest: a failed trading-day check no longer loses the FX quote; `us_quotes` cleanup refuses to remove more
+  than 20%; a bond value not dated today isn't stored (skipped on a holiday, an error on a trading day).
 
 ## 2026-11-30 — Audit group 3: retention, KRX schedule, Telegram in parallel
-- `ingest_runs` kept 30 days (was 90; recent failures are what's looked at), and a new pg_cron job,
-  `cron-history-cleanup` (18:20 KST), keeps 7 days of `cron.job_run_details` (14,243 rows, 9.4 MB since 10-11).
-- KRX: the 07:00/07:30 runs never found the day (KRX publishes ~08:00), and the 08:00 run also asked for today, which
-  is never there in the morning: 20–35 s of its 50–79 s. Now: cron 08:00–10:30 KST (`0,30 23,0-1 * * *`, applied),
-  no today, newest day first, 2 at a time, none started after 110 s (`deferred`). A weekday with no data at all is
-  a holiday once KRX has a later day (KIS's "not a trading day" alone isn't trusted: wrong once, a day would be
-  skipped for good).
-- Telegram: 4 channels polled at a time (one after another reached the 60 s deadline at ~35 channels; 50 allowed).
-  The outage rule counts in the order channels finish. Deployed with a race (16:05–): a worker checked a channel was
-  left, paused 300 ms, then read past the end of the list, so runs polled a channel "undefined", failed, and alerted
-  "channel undefined started failing" every few minutes (no data harmed: every real channel was polled). Fixed: a
-  worker takes its channel before the pause; a test with pauses and 4 workers fails on the old loop.
-- Decided not to do: an outside check that the report arrives (the operator watches for it); Telegram bursts of
-  more than 100 posts between polls (5 pages of 20: ~30 h of the busiest channel).
+- Retention: `ingest_runs` 30 days (was 90); `cron.job_run_details` 7 days (14,243 rows, 9.4 MB since 10-11).
+- KRX: KRX publishes ~08:00, so cron is now 08:00–10:30 KST, no request for today, newest day first. A weekday with
+  no data is a holiday only once KRX has a later day (KIS's "not a trading day" was wrong once).
+- Telegram: 4 channels polled at a time (one at a time hit the 60 s deadline at ~35 channels). Shipped with a race
+  that polled channel "undefined" and alerted every few minutes (no data harmed); fixed, with a test.
+- Decided not to do: an outside check that the report arrives; bursts over 100 posts between polls.
 
 ## 2026-11-30 — Cold calls: measured from Supabase's logs
-- Supabase's logs already record what a cold call costs: the gateway log has each request's upstream time
-  (`x-envoy-upstream-service-time`) and worker (`execution_id`); the function log has a `booted` event with the request
-  that started the worker (1,228 of 1,229 boots match a request). Read 24 h per query, at most 1,000 rows; on 11-30
-  they still went back to 10-11 (the function's first weeks), so retention isn't the limit yet.
-- 11-23 → 11-30: 32% of forwarded requests started a Mumbai worker (boot p50 108 ms); Mumbai upstream p50 664 ms cold vs
-  123 ms warm. `tool_calls` alone can't show it: `latency_ms` starts at the tool handler, and the landing worker's
-  start-up is in no column. Request ids are readable in the worker (`sb-request-id`, `SB_EXECUTION_ID`; checked with
-  a one-off deploy, reverted).
-- `tool_calls` now stores both workers' request and execution ids (the landing copy passes its own in headers), and
-  Mumbai logs one `rpc <method> [tool]` line per forwarded request (never arguments). `deno task cold-report
-  [--hours N]` joins them on demand; no scheduled job.
-- Unexplained: 1,789 forwarded requests vs 1,174 `tool_calls` rows in the same week, nearly all tool-call sized.
-- `docs/network.pdf` rewritten (source `docs/network.html`): each stage from gateway to answer, and the number that
-  shows it.
+- Supabase's logs show what a cold call costs: the gateway log has each request's upstream time and worker; the
+  function log has a `booted` event per new worker. `tool_calls` alone can't: `latency_ms` starts at the handler.
+- 11-23 → 11-30: 32% of forwarded requests started a Mumbai worker; Mumbai upstream p50 664 ms cold vs 123 warm.
+- `tool_calls` now stores both workers' request and execution ids; `deno task cold-report [--hours N]` joins them
+  with the logs on demand.
+- `docs/network.pdf` rewritten: each stage from gateway to answer, and the number that shows it.
 
-## 2026-12-01 — Call ids checked; rpc lines carry their request id
-- Ids work: all 164 calls since the 11-30 09:00 UTC deploy have the four ids, all found in the gateway log; cold/warm
-  from boot events is right (the boot line's request_id is the request that started the worker).
-- But the function log stamps every line a worker writes with its first request's id (one worker's 8 `rpc` lines all
-  carried the boot request's), so report section 4 named the wrong method. `rpc` lines are now
-  `rpc <request id> <method> [tool]`; the report reads the id from the text and skips older lines.
-- First 21 h (p50, ms): Mumbai upstream 710 cold vs 128 warm; landing in us-east-1 1,315 cold vs 709 warm.
-  Forwarded non-tool methods (`subscriptions/listen` about every 2.5 min in bursts, `server/discover`) each started
-  a Mumbai worker.
-- `live_prices` cleanup checked: after the 11-30 18:00 report the oldest day is 11-20 (8 days, ~2,771 rows each).
-- Yahoo over a full US session (Mon 11-30, 13:03–21:58 UTC): 108 of 108 `us` runs ok, every run stored every tracked
-  symbol (749–777) and all 10 market values, no 429. `global` 144 a day, none failed since 11-26.
-- 국고채 at 18:30 is final: 11-27's six stored values equal KIS's previous close read on 11-30. Runs 11-26/27/30 all
-  had the day's value by 18:30.
-- **Decided:** no US 2Y (the only source considered, Treasury.gov, is daily). US yields stay 13W/5Y/10Y/30Y.
-- BOK base rate added (`KRBASE`): ECOS table 722Y001 item 0101000, daily series, fetched with the `bonds` set at
-  18:30. **Why the `sample` key:** ECOS sign-up unavailable (12-01); it allows 10 rows per call, and 10 days are asked.
-  A registered key goes in `ECOS_API_KEY`. ECOS runs ~2 days behind (12-01: newest 11-29; the 11-26 hike to 3.25%
-  shows from 11-26). `prev_close` = the day before, like other rows. `get_market_overview` lists it as `bok_base_rate`,
-  apart from the bonds.
+## 2026-12-01 — Call ids checked, BOK base rate, plan: hybrid search
+- Call ids in `tool_calls` work (164 of 164 found in the gateway log). The function log tags every line with the
+  worker's first request id, so `rpc` lines now carry their own (`rpc <request id> <method>`).
+- First 21 h, p50: Mumbai upstream 710 ms cold vs 128 warm. Forwarded `subscriptions/listen` / `server/discover`
+  each start a Mumbai worker.
+- Closed: `live_prices` keeps 10 days (oldest 11-20); Yahoo gave no 429 over a full US session (108 of 108 runs);
+  국고채 at 18:30 is final (11-27 matched KIS's close read on 11-30). Decided: no US 2Y.
+- BOK base rate (`KRBASE`) from ECOS with the `bonds` set. ECOS's public `sample` key (sign-up unavailable; 10 rows a
+  call is enough), `ECOS_API_KEY` overrides. ECOS lags ~2 days.
+- Plan: hybrid search is Phase 4 (hand-picked events need choosing and re-gating, and still miss topics), thesis
+  tracking Phase 5. Event clustering and a wiki pending validation.
+
+## 2026-12-02 — Requests weighed: US ETF flows, hybrid search; validate before building
+- US-listed ETF flows into Korean stocks (a user's request): pending validation, not built. **Why:** only USDKRW is
+  in hand; the rest needs ~6–8 issuer parsers to maintain, and the need is unclear. Details in plan.md.
+- Hybrid search (Phase 4): check demand with PBs first. **Why:** the case rests on 35 searches from 2 users. Ask
+  about recent searches, and show 5 logged queries with embeddings next to today's results.
+- Phases 4–5 written up for PBs (Claude doc, 9 assumptions to test). Build Phase 4 only if PBs search by topic and
+  retry or give up; if they search by stock name, Phase 5 starts on tags alone.
 
 ## Open
-- Cold calls, first: a new worker's own first-request work. A cold Mumbai worker costs ~+540 ms (upstream p50 664 vs
-  123 ms), of which the logged boot is ~110 ms, so trimming imports alone can't do much (except lazy imports on the
-  landing copy, which only forwards). The rest: pre-boot (platform), the token check (`createRemoteJWKSet` fetches
-  the auth keys on a new worker's first request; cost not measured) and the first PostgREST connection.
-  After a few days of calls with ids (from 11-30 09:00 UTC): `deno task cold-report --hours 96`, then
-  1. time the token check and log it with the `rpc` line;
-  2. compare the first query step in `timings`, cold vs warm;
-  3. if they dominate: keys held in the worker (no fetch), and a trivial query started on arrival in parallel with
-     the token check.
-  Also: the 615 forwarded requests without a `tool_calls` row (report section 4, `rpc` lines; correct only for
-  requests after the 12-01 deploy). Likely candidates: `subscriptions/listen`, `server/discover`; if so, answer them
-  on the landing copy (`LOCAL_METHODS`) and save a hop and a Mumbai cold start each.
-- Cold calls, set aside (revisit only if the above falls short): a keep-warm ping is unlikely to hold. Workers are
-  short-lived even under steady traffic (11-23 → 11-30: p50 2 requests each, none served requests over more than 74 s),
-  a live worker doesn't mean the next call reaches it, it must cover two regions, and cold calls are mostly the
-  unattended routine. Moving to `us-east-1` removes the hop and the landing worker; weigh it by report section 2's
-  "landing − Mumbai" once there's data.
-- Also `screen_stocks`' cold SQL (1.3–1.9 s vs ~0.25 s warm): `explain (analyze, buffers)` after idle. PERF-1 / PERF-6
-  need re-measuring with warm and after-idle calls apart (`deno task bench --region us-east-1`, after 15:30).
-- Load benchmark (`bench:load`, not built): latency and errors at 1 → 50 concurrent calls, read-only tools, operator
-  key, short runs.
+- Cold calls: a cold Mumbai worker costs ~+540 ms, of which the boot is ~110 ms. After a few days of calls with ids,
+  `deno task cold-report --hours 96`, then time the token check (it fetches the auth keys on a worker's first
+  request) and the first query cold vs warm; if they dominate, keep the keys in the worker and warm the connection
+  in parallel. Also answer forwarded `subscriptions/listen` / `server/discover` on the landing copy?
+- Cold calls, set aside: a keep-warm ping (workers are short-lived anyway: p50 2 requests each). Moving to
+  `us-east-1` removes the hop; weigh it by the report's "landing − Mumbai".
+- `screen_stocks`' cold SQL (1.3–1.9 s vs ~0.25 s warm): `explain (analyze, buffers)` after idle. Re-measure PERF-1 /
+  PERF-6 with warm and after-idle calls apart.
+- Load benchmark (`bench:load`, not built): 1 → 50 concurrent calls, read-only tools, short runs.
