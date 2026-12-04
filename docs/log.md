@@ -254,6 +254,29 @@ What was done and why. Oldest first; new entries go at the bottom.
   shorts/, live/ and embed/ links: YouTube's public oEmbed gives the video's `author_url` (the channel's @handle
   link), then the existing handle lookup. 2 fetches, no key. Missing or private video → "not a YouTube channel".
 
+## 2026-12-04 — Gate v7: short posts are read with their images
+- Image posts were judged blind: no text → noise without a call; a short caption ("딸원 1,320", "일본 현상황") often
+  noise too. Last 7 days: 77 Telegram image-only, 33 Telegram short-caption and 5 X image-only posts labeled noise.
+- `_shared/images.ts` (`getPostImages`): X from the stored pbs.twimg.com links (don't expire; `name=medium`);
+  Telegram from the post's embed page at read time (`t.me/<ch>/<id>?embed=1`), since telesco.pe links expire
+  (2-week-old ones 404; CDN max-age 3 h). One page has a whole album; a video gives its thumbnail. At most 4 images.
+- The gate sends the images (base64, before the text) for posts with media and ≤ 50 characters of text
+  (`IMAGE_TEXT_MAX`); a failed fetch gates on the text alone. Companies named only in an image count when the
+  image is about them, not every logo (a media-bias chart got ~55 media companies before that rule).
+- Dry run on 6 noise posts: 3 charts/screenshots → market, 2 chatter → noise, an image-only stock table → 18 KR stocks.
+  ~1.3–2.2k input tokens a post (vs ~1k text-only).
+- Re-gated last week's 100 media posts labeled noise (≤ 50 characters): Telegram 83 of 95 → market (26 with
+  stock tags, mostly image-only stock tables), X 1 of 5 (the 4 left are Bespoke's "Quote of the Day" cards).
+
+## 2026-12-04 — get_post_images: the model can look at a post's images
+- Feeds only say a post has images (`has_media`, X `images` links), which most MCP clients never open.
+  `get_post_images(post)` takes a t.me or x.com link and returns the images (≤ 4, a video's thumbnail) as MCP
+  image content, one post at a time, never in feeds (size).
+- Telegram: any public channel. The embed page comes through telegram-ingest's new `?embed=<channel>/<id>` relay
+  in Seoul (same rules as `?page`; falls back to a direct fetch), because Telegram hides some channels from Mumbai.
+  The CDN files are fetched from Mumbai directly: works in production. X: collected posts only (stored links).
+- Embed-page fixtures are gitignored like the others: `deno task fixtures embed`; without them those tests skip.
+
 ## Open
 - Cold calls: a cold Mumbai worker costs ~+540 ms, of which the boot is ~110 ms. After a few days of calls with ids,
   `deno task cold-report --hours 96`, then time the token check (it fetches the auth keys on a worker's first

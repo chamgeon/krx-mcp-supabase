@@ -80,6 +80,7 @@ column points at the test that proves it, or is empty where none exists yet.
 | FR-X-2 | M | `x-ingest` asks for every account's posts since its last poll (minus 10 minutes) in one actor run; a failed run leaves the poll point unchanged, so no post is skipped. | db_test: "pollAccounts: …" |
 | FR-X-3 | M | `get_x_feed` returns posts from the user's accounts (or all), newest first, with quoted text and image links, filtered by account, days and every word of `query`; the answer as sent stays ≤ 64 KB, keeping as many of the newest posts as fit and saying how many it left out. | mcp_test: "get_x_feed: …", "X accounts: …"; `mcp/x_test.ts` (fitPosts) |
 | FR-X-4 | M | X posts go through the same gate as Telegram posts (label, KR codes and US tickers that pass the name check, events in their window), read with the post they quote; an edited post or a new event re-gates them; `get_x_feed` hides noise unless `include_noise` and filters by `stock`, `us_stock`, `event`. | db_test: "X gate: …"; mcp_test: "get_x_feed: noise hidden …" |
+| FR-IMG-1 | S | Posts with media and ≤ 50 characters of text are gated with their images (Telegram's fetched at gate time from the post's embed page, X's from the stored links); a failed fetch gates on the text alone. `get_post_images` returns a post's images (≤ 4) for the model to see, the Telegram page coming through the Seoul relay. | `_shared/images_test.ts`, `_shared/gate_test.ts` ("images: …"); db_test: gateBatch (images); mcp_test: "get_post_images: …" |
 
 ### Data pipeline
 

@@ -12,8 +12,13 @@ export const GATE_PRICE = { input: 0.10, output: 0.50 } // $ per million tokens 
 // English name; v3 english_name and a US name check; v4 one name in the listing's language (the model often ignored
 // the rule); v5 written (as in the post) + listed_name (official name on its exchange), posts in any language; v6 the
 // same, but a long Telegram post comes in numbered parts (./chunk.ts) and the answer says which parts are about which
-// events (chunk_events); a post that isn't chunked gets v5's prompt exactly. telegram_messages.gate_version records it.
-export const GATE_VERSION = 'v6'
+// events (chunk_events); a post that isn't chunked gets v5's prompt exactly; v7 the same, but a post with images and
+// little text (IMAGE_TEXT_MAX) comes with its images (./images.ts), and isn't noise just for having no text.
+// telegram_messages.gate_version records it.
+export const GATE_VERSION = 'v7'
+// A post with media and at most this much text is gated with its images: the caption alone ("딸원 1,320", "일본 현상황")
+// doesn't say what the post is. Longer posts say it in their text, so their images aren't fetched (log 2026-12-04).
+export const IMAGE_TEXT_MAX = 50
 
 export type GatePost = {
   username: string
@@ -24,8 +29,10 @@ export type GatePost = {
   forwarded_from: string | null
 }
 // What the gate reads of a post (Telegram's or X's: the source's own key isn't part of it). With `chunks`, the post
-// is shown as those numbered parts instead of `text` (a long Telegram post, ./chunk.ts).
-export type GateInput = Omit<GatePost, 'msg_id'> & { chunks?: string[] }
+// is shown as those numbered parts instead of `text` (a long Telegram post, ./chunk.ts). With `images`, the model
+// sees them before the text (a short post's, IMAGE_TEXT_MAX).
+export type GateImage = { media_type: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif'; data: string } // base64
+export type GateInput = Omit<GatePost, 'msg_id'> & { chunks?: string[]; images?: GateImage[] }
 export type GateEvent = { id: string; description: string }
 export type Stock = { isu_cd: string; isu_nm: string }
 export type UsSymbol = { ticker: string; name: string; exchange?: string }
@@ -300,7 +307,15 @@ export function userMessage(p: GateInput): string {
     `Channel: ${p.username}`,
     `Posted: ${kst} KST`,
     ...(p.forwarded_from ? [`Forwarded from: ${p.forwarded_from}`] : []),
-    ...(p.has_media ? ['Has an image or video (not shown)'] : []),
+    ...(p.images?.length
+      ? [`The post's ${p.images.length === 1 ? 'image is' : `${p.images.length} images are`} attached (a video's is its ` +
+        'thumbnail): read it as part of the post. A short caption usually names what the image shows; a chart, a ' +
+        'quote screen or a news screenshot is market information. A company named only in the image counts when the ' +
+        'image is about it as a business or a stock (its chart, its news, a table of stocks), not every name or logo ' +
+        'in a picture (written: the name as the image shows it).']
+      : p.has_media
+      ? ['Has an image or video (not shown)']
+      : []),
     '',
     '<post>',
     p.chunks?.length ? p.chunks.map((c, i) => `[${i + 1}]\n${c}`).join('\n\n') : p.text,
@@ -310,7 +325,7 @@ export function userMessage(p: GateInput): string {
 
 export type GateAnswer = {
   label: 'market' | 'noise'
-  reason: 'empty' | 'model' // empty: no text, labeled noise without a call
+  reason: 'empty' | 'model' // empty: no text and no images, labeled noise without a call
   companies: Company[]
   events: string[]
   chunkEvents?: string[][] // with chunks: the events of each part, in order (none = [])
@@ -325,7 +340,7 @@ export async function askGate(
   events: GateEvent[],
   opts: { thinking?: boolean } = {},
 ): Promise<GateAnswer> {
-  if (!post.text.trim()) return { label: 'noise', reason: 'empty', companies: [], events: [] }
+  if (!post.text.trim() && !post.images?.length) return { label: 'noise', reason: 'empty', companies: [], events: [] }
   const t0 = performance.now()
   const chunked = (post.chunks?.length ?? 0) > 1
   const format = { type: 'json_schema' as const, schema: outputSchema(events, chunked) }
@@ -333,7 +348,15 @@ export async function askGate(
     model: GATE_MODEL,
     max_tokens: 8000, // long digests list dozens of companies
     system: systemPrompt(events, chunked),
-    messages: [{ role: 'user', content: userMessage(post) }],
+    messages: [{
+      role: 'user',
+      content: post.images?.length
+        ? [
+          ...post.images.map((i) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: i.media_type, data: i.data } })),
+          { type: 'text' as const, text: userMessage(post) },
+        ]
+        : userMessage(post),
+    }],
     ...(opts.thinking
       ? { output_config: { effort: 'low' as const, format } }
       : { thinking: { type: 'disabled' as const }, output_config: { format } }),

@@ -59,6 +59,7 @@ news for why a stock moved.
 | `get_my_x_accounts()` / `update_my_x_accounts(add?, remove?)` | X accounts the user follows (their default feed); follows / unfollows them |
 | `list_x_accounts()` | Collected X accounts: name, bio, followers, verified, profile link, post counts, latest post and poll status |
 | `get_x_feed(account?, query?, stock?, us_stock?, event?, include_noise?, days?, limit?)` | Recent posts from the user's accounts (or all), newest first (default 30, at most 100, within 3 days by default): text, quoted post, chart image links, the stocks and events the gate tagged, views, likes, link. Noise is hidden unless `include_noise`; `query` keeps posts with every word; `stock`/`us_stock`/`event` filter by tag. The answer stays ≤ 64 KB (~90 English posts, ~40–50 Korean) and says how many it left out |
+| `get_post_images(post)` | One Telegram or X post's images (at most 4; a video's thumbnail), returned as images for the model to look at: charts, quote screens, tables of stocks. Takes the post's `t.me` or `x.com` link; Telegram posts from any public channel, X posts only if collected |
 
 ### `screen_stocks`
 

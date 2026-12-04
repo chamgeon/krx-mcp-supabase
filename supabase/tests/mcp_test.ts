@@ -187,6 +187,7 @@ test('tools/list: exactly the expected tools, each described', async () => {
     'add_youtube_channel', 'get_my_youtube_channels', 'get_youtube_transcript', 'list_youtube_channels', 'list_youtube_videos',
     'update_my_youtube_channels',
     'add_x_account', 'get_my_x_accounts', 'get_x_feed', 'list_x_accounts', 'update_my_x_accounts',
+    'get_post_images',
   ].sort())
   for (const t of tools) {
     assert((t.description ?? '').length > 20, `${t.name} has no real description`)
@@ -796,6 +797,18 @@ async function withX(fn: () => Promise<void>) {
     await admin.from('x_accounts').delete().eq('username', XA)
   }
 }
+
+test('get_post_images: X posts from the collection by link or id; a missing image is skipped; bad links say so', async () => {
+  await withX(async () => {
+    const none = await call('get_post_images', { post: `https://x.com/${XA}/status/1000000000000000002` })
+    assertEquals([none.post, none.images, none.note], [`https://x.com/${XA}/status/1000000000000000002`, 0, 'this post has no images'])
+    // its stored image link doesn't exist on pbs.twimg.com: skipped with the reason, not an error
+    const gone = await call('get_post_images', { post: '1000000000000000001' })
+    assertEquals([gone.images, gone.skipped.length], [0, 1])
+    assertEquals((await call('get_post_images', { post: 'https://x.com/someone/status/1999999999999999999' })).error.includes('not collected'), true)
+    assertEquals((await call('get_post_images', { post: 'hello' })).error.includes('not a post link'), true)
+  })
+})
 
 test('get_x_feed: one account, newest first, within days; quotes and chart images; query needs every word', async () => {
   await withX(async () => {

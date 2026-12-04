@@ -2,7 +2,7 @@
 // experiment (docs/log.md). The model call itself isn't tested here (it needs the API).
 // Run from the repo root: deno task test
 
-import { assertEquals, assertThrows } from 'jsr:@std/assert@1.0.19'
+import { assert, assertEquals, assertThrows } from 'jsr:@std/assert@1.0.19'
 import type Anthropic from 'npm:@anthropic-ai/sdk@1.5.0'
 import { askGate, checker, chunkTags, type Company, coreName, mentions, outputSchema, parseSymbolFile, systemPrompt, userMessage } from './gate.ts'
 
@@ -192,4 +192,36 @@ Deno.test('OTHER: a company the model calls unlisted is tagged only by an exact 
   assertEquals(withAnt([other('오픈AI', 'OpenAI')]).us, []) // not listed
   assertEquals(withAnt([other('카카오', '카카오')]).us, [])
   assertEquals(check([other('앤트로픽', 'Anthropic')]).us, []) // no ANT in the list: nothing
+})
+
+// ---- images (v7) ----------------------------------------------------------------------------------
+
+Deno.test('images: sent before the text; a post with images but no text is asked, not noise; no images: as before', async () => {
+  const reqs: { messages: { content: unknown }[] }[] = []
+  const client = {
+    messages: {
+      create: (req: { messages: { content: unknown }[] }) => {
+        reqs.push(req)
+        return Promise.resolve({
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: JSON.stringify({ label: 'market', companies: [], events: [] }) }],
+          usage: { input_tokens: 1, output_tokens: 1 },
+        })
+      },
+    },
+  } as unknown as Anthropic
+  const img = { media_type: 'image/jpeg' as const, data: 'AAAA' }
+  const a = await askGate(client, { ...post, text: '', has_media: true, images: [img] }, EV)
+  assertEquals([a.label, a.reason], ['market', 'model'])
+  const content = reqs[0].messages[0].content as { type: string; source?: unknown; text?: string }[]
+  assertEquals(content.map((b) => b.type), ['image', 'text'])
+  assertEquals(content[0].source, { type: 'base64', media_type: 'image/jpeg', data: 'AAAA' })
+  assert(content[1].text!.includes('image is attached') && !content[1].text!.includes('not shown'))
+  // No images: a plain string, the media line as before, and an empty post is still noise without a call
+  await askGate(client, { ...post, has_media: true }, EV)
+  assertEquals(typeof reqs[1].messages[0].content, 'string')
+  assert((reqs[1].messages[0].content as string).includes('Has an image or video (not shown)'))
+  assertEquals((await askGate(client, { ...post, text: '', has_media: true }, EV)).reason, 'empty')
+  assertEquals(reqs.length, 2)
+  assert(userMessage({ ...post, images: [img, img] }).includes('2 images are attached'))
 })

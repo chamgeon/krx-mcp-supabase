@@ -6,13 +6,17 @@
 // scheduled run) can take the same posts: harmless, a post is just gated twice. Also keeps us_symbols fresh (daily) for the US check and find_us_stock.
 // A Telegram post over CHUNK_POSTS_OVER characters is gated as numbered chunks (../_shared/chunk.ts), and its chunks
 // are stored with their own tags in telegram_chunks (replaced on every gating; none for a shorter post).
+// A post with media and little text (IMAGE_TEXT_MAX) is gated with its images (../_shared/images.ts), fetched now: a
+// Telegram post's from its embed page (this function runs in Seoul, where every channel's pages load). If they can't
+// be fetched, the post is gated on its text alone, as before.
 
 import type Anthropic from 'npm:@anthropic-ai/sdk@1.5.0'
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.119.0'
 import {
-  askGate, checker, chunkTags, GATE_VERSION, type GateEvent, type GateInput, parseSymbolFile, type Stock, SYMBOL_FILES,
-  symbolFileUrl, type UsSymbol,
+  askGate, checker, chunkTags, GATE_VERSION, type GateEvent, type GateImage, type GateInput, IMAGE_TEXT_MAX, parseSymbolFile,
+  type Stock, SYMBOL_FILES, symbolFileUrl, type UsSymbol,
 } from '../_shared/gate.ts'
+import { getPostImages, type PostRef } from '../_shared/images.ts'
 import { CHUNK_POSTS_OVER, chunkPost } from '../_shared/chunk.ts'
 import { allRows } from '../_shared/ops.ts'
 
@@ -27,6 +31,8 @@ const MIN_SYMBOLS = 5000 // ~7,500 listed; far fewer means the files changed for
 export type GateSummary = {
   gated: number
   noise: number
+  with_images: number // gated with their images (IMAGE_TEXT_MAX)
+  image_errors?: string[] // the first few posts whose images couldn't be fetched (gated on their text)
   failed: number
   left: number | null // still ungated after this run (the backlog)
   tokens: { input: number; output: number }
@@ -108,7 +114,11 @@ export type GateTarget = {
   key: (row: Row) => Record<string, string | number> // the row to write back to
   name: (row: Row) => string // in error messages
   chunks?: string // the table long posts' chunks go to (Telegram only)
+  images: (row: Row) => PostRef | null // where a post's images come from; null: it has none
 }
+// Fetches a post's images for the gate (getPostImages; tests pass their own)
+export type ImageSource = (post: PostRef) => Promise<GateImage[]>
+const fetchImages: ImageSource = async (post) => (await getPostImages(post)).images
 export const TELEGRAM_POSTS: GateTarget = {
   table: 'telegram_messages',
   columns: 'username, msg_id, ts, text, has_media, forwarded_from',
@@ -116,6 +126,7 @@ export const TELEGRAM_POSTS: GateTarget = {
   key: (r) => ({ username: r.username, msg_id: r.msg_id }),
   name: (r) => `${r.username}/${r.msg_id}`,
   chunks: 'telegram_chunks',
+  images: (r) => (r.has_media ? { source: 'telegram', username: r.username, msg_id: r.msg_id } : null),
 }
 // An X post is read with the post it quotes (a quote is often only a comment on it), and its images count as media
 export const X_POSTS: GateTarget = {
@@ -130,16 +141,18 @@ export const X_POSTS: GateTarget = {
   }),
   key: (r) => ({ id: r.id }),
   name: (r) => `@${r.username}/${r.id}`,
+  images: (r) => ((r.media ?? []).length ? { source: 'x', media: r.media } : null),
 }
 
 /** Gates up to `limit` of the newest ungated posts (Telegram's unless another target is given) and writes the results back. */
 /** `stopAt` (epoch ms, optional): the caller's own deadline; no call starts after it or after GATE_DEADLINE_MS. */
 export async function gateBatch(
   supabase: SupabaseClient, client: Anthropic, limit = GATE_BATCH, target = TELEGRAM_POSTS, stopAt = Infinity,
+  images: ImageSource = fetchImages,
 ): Promise<GateSummary> {
   const t0 = performance.now()
   const until = Math.min(t0 + GATE_DEADLINE_MS, t0 + (stopAt - Date.now()))
-  const sum: GateSummary = { gated: 0, noise: 0, failed: 0, left: null, tokens: { input: 0, output: 0 }, ms: 0 }
+  const sum: GateSummary = { gated: 0, noise: 0, with_images: 0, failed: 0, left: null, tokens: { input: 0, output: 0 }, ms: 0 }
   const { data: posts, error } = await supabase.from(target.table)
     .select(target.columns)
     .is('gated_at', null).order('ts', { ascending: false }).limit(limit)
@@ -153,9 +166,19 @@ export async function gateBatch(
     const allEvents = (ev.data ?? []) as WindowedEvent[]
     const check = checker(stocks, symbols)
     const errors: string[] = []
+    const imageErrors: string[] = []
     await pool(posts as unknown as Row[], GATE_CONCURRENCY, async (p) => {
       try {
-        const input = target.input(p)
+        const input: GateInput = target.input(p)
+        const ref = input.text.trim().length <= IMAGE_TEXT_MAX ? target.images(p) : null
+        if (ref) {
+          try {
+            const got = await images(ref)
+            if (got.length) input.images = got
+          } catch (e) {
+            if (imageErrors.length < 3) imageErrors.push(`${target.name(p)}: ${(e as Error).message.slice(0, 200)}`)
+          }
+        }
         const parts = target.chunks && input.text.length > CHUNK_POSTS_OVER ? chunkPost(input.text) : []
         const chunks = parts.length > 1 ? parts : []
         const a = await askGate(client, chunks.length ? { ...input, chunks } : input, eventsAt(allEvents, p.ts))
@@ -182,6 +205,7 @@ export async function gateBatch(
         if (e) throw new Error(`save: ${e.message}`)
         sum.gated++
         if (a.label === 'noise') sum.noise++
+        if (input.images) sum.with_images++
         sum.tokens.input += a.usage?.input ?? 0
         sum.tokens.output += a.usage?.output ?? 0
       } catch (e) {
@@ -190,6 +214,7 @@ export async function gateBatch(
       }
     }, until)
     if (errors.length) sum.errors = errors
+    if (imageErrors.length) sum.image_errors = imageErrors
     // Every call failed: not one odd post but the key, the API or the schema. Fails the run, which alerts (hourly).
     if (sum.failed && !sum.gated && sum.failed >= Math.min(3, posts.length)) sum.error = `gate: every call failed: ${errors[0]}`
   }

@@ -6,6 +6,7 @@
 //   deno task fixtures krx 20261113    # KRX for one day (default 20261113)
 //   deno task fixtures kis             # KIS snapshot now (live during the session, last close otherwise)
 //   deno task fixtures telegram ehdwl  # one public channel's preview page (default ehdwl)
+//   deno task fixtures embed           # two posts' embed pages (an album, a video) for the image tests
 //   deno task fixtures market          # KIS: KOSPI/KOSDAQ, KRW/USD, KR government bond yields (market-ingest)
 //   deno task fixtures yahoo           # Yahoo Finance: US indices, yields, a few stocks / ETFs (market-ingest ?set=us)
 //
@@ -175,13 +176,27 @@ async function telegram(channel: string) {
   await save(TG_DIR, `tme_s_${channel}.html`, await res.text())
 }
 
+// Embed pages of single posts (../supabase/functions/_shared/images_test.ts): a 3-photo album and a video post (the
+// video one also shows a flag emoji as an image, which isn't the post's)
+async function embeds() {
+  for (const post of ['stockbot/9212', 'insidertracking/70854']) {
+    const res = await fetch(`https://t.me/${post}?embed=1&mode=tme`, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; kr-stock-mcp/1.0; public channel reader)' },
+      redirect: 'manual',
+    })
+    if (res.status !== 200) throw new Error(`t.me/${post}: HTTP ${res.status}`)
+    await save(TG_DIR, `tme_embed_${post.replace('/', '_')}.html`, await res.text())
+  }
+}
+
 // ---- main -----------------------------------------------------------------------------------------
 
 const [what = 'all', arg] = Deno.args
-const env = what === 'telegram' || what === 'yahoo' ? {} : loadEnv()
+const env = what === 'telegram' || what === 'yahoo' || what === 'embed' ? {} : loadEnv()
 const basDd = what === 'krx' && arg ? arg : '20261113'
 if (what === 'all' || what === 'krx') await krx(env, basDd)
 if (what === 'all' || what === 'kis') await kis(env, basDd)
 if (what === 'all' || what === 'market') await market(env)
 if (what === 'all' || what === 'yahoo') await yahoo()
 if (what === 'all' || what === 'telegram') await telegram(what === 'telegram' && arg ? arg : 'ehdwl')
+if (what === 'all' || what === 'embed') await embeds()

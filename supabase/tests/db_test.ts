@@ -680,6 +680,7 @@ Deno.test('monitored: alertOn skips the hourly alert for some failures (telegram
 
 import type Anthropic from 'npm:@anthropic-ai/sdk@1.5.0'
 import { gateBatch, refreshUsSymbols, X_POSTS } from '../functions/telegram-ingest/gating.ts'
+import { GATE_VERSION } from '../functions/_shared/gate.ts'
 
 const GATE_CH = 'testchannel_a'
 const gatePost = (msg_id: number, text: string, extra: Record<string, unknown> = {}) =>
@@ -742,13 +743,17 @@ Deno.test('gate: adding an event re-gates the posts in its window; editing it do
   })
 })
 
-// A stand-in for the Anthropic client: answers every post with `answer`, or fails
+// A stand-in for the Anthropic client: answers every post with `answer`, or fails. A call with images is recorded
+// as "[N images]" before its text.
 function fakeClaude(answer: (text: string) => unknown | Error) {
   const calls: string[] = []
   const client = {
     messages: {
-      create: (req: { messages: { content: string }[] }) => {
-        const text = req.messages[0].content
+      create: (req: { messages: { content: string | { type: string; text?: string }[] }[] }) => {
+        const c = req.messages[0].content
+        const text = typeof c === 'string'
+          ? c
+          : `[${c.filter((b) => b.type === 'image').length} images]\n${c.find((b) => b.type === 'text')?.text ?? ''}`
         calls.push(text)
         const a = answer(text)
         if (a instanceof Error) return Promise.reject(a)
@@ -787,7 +792,7 @@ Deno.test({
         const sum = await gateBatch(db, client, 10)
         assertEquals([sum.gated, sum.noise, sum.failed, sum.left, calls.length], [2, 1, 0, 0, 1])
         const p = await getPost(2007)
-        assertEquals([p.label, p.stock_codes, p.us_tickers, p.events, p.gate_version], ['market', ['900001'], ['MSFT', 'NVDA'], ['test-ipo'], 'v6'])
+        assertEquals([p.label, p.stock_codes, p.us_tickers, p.events, p.gate_version], ['market', ['900001'], ['MSFT', 'NVDA'], ['test-ipo'], GATE_VERSION])
         assertEquals((await getPost(2009)).label, 'noise')
       })
 
@@ -824,6 +829,32 @@ Deno.test({
         assertEquals(calls[1].includes('[1]'), false)
         const { count } = await db.from('telegram_chunks').select('idx', { count: 'exact', head: true }).eq('username', GATE_CH).eq('msg_id', 2017)
         assertEquals(count, 0)
+      })
+
+      // A post with media and little text is gated with its images, even with no text at all; a longer one isn't
+      // (its images aren't fetched); images that can't be fetched leave the post gated on its text
+      const IMG = { media_type: 'image/jpeg' as const, data: 'AAAA' }
+      await withGatePosts([
+        gatePost(2019, '딸원 1,320', { has_media: true }),
+        gatePost(2021, '', { has_media: true }),
+        gatePost(2023, `엔비디아 ${'긴 설명 문장. '.repeat(10)}`, { has_media: true }),
+        gatePost(2025, '일본 현상황', { has_media: true }),
+      ], async () => {
+        const asked: number[] = []
+        const source = (ref: { source: string; msg_id?: number }) => {
+          asked.push(ref.msg_id!)
+          return ref.msg_id === 2025 ? Promise.reject(new Error('t.me/x: HTTP 500')) : Promise.resolve([IMG, IMG])
+        }
+        const { client, calls } = fakeClaude(() => ({ label: 'market', companies: [], events: [] }))
+        const sum = await gateBatch(db, client, 10, undefined, undefined, source)
+        assertEquals([sum.gated, sum.noise, sum.with_images, sum.failed, calls.length], [4, 0, 2, 0, 4])
+        assertEquals(asked.sort(), [2019, 2021, 2025])
+        assertEquals(sum.image_errors?.length, 1)
+        const withImages = calls.filter((c) => c.startsWith('[2 images]'))
+        assertEquals(withImages.length, 2)
+        assert(withImages.every((c) => c.includes('images are attached') && !c.includes('not shown')), withImages[0])
+        assert(calls.some((c) => c.includes('일본 현상황') && c.includes('Has an image or video (not shown)')), 'fetch failed: text only')
+        assertEquals((await getPost(2021)).label, 'market') // no text, but its images were read
       })
 
       // Every call failing is reported as a gate error (the run fails and alerts); the post stays ungated
@@ -1076,7 +1107,7 @@ Deno.test('X gate: posts are read with the post they quote, labeled and tagged; 
     assert(quoted.includes('Has an image'), 'images count as media')
     const get = async (id: string) => (await db.from('x_posts').select('label, us_tickers, gate_version, gated_at').eq('id', id).single()).data!
     const a = await get('9100000000000000001')
-    assertEquals([a.label, a.us_tickers, a.gate_version], ['market', ['MSFT', 'NVDA'], 'v6'])
+    assertEquals([a.label, a.us_tickers, a.gate_version], ['market', ['MSFT', 'NVDA'], GATE_VERSION])
     assertEquals((await get('9100000000000000002')).label, 'noise')
 
     // a poll that sends the same text keeps the tags; an edit re-gates

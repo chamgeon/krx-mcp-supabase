@@ -28,6 +28,7 @@ import {
 import { registerTelegramTools } from './telegram.ts'
 import { registerYoutubeTools } from './youtube.ts'
 import { registerXTools } from './x.ts'
+import { registerImageTools } from './images.ts'
 import { early, type Step, step, timeCall } from './timing.ts'
 import {
   arrivalHeaders,
@@ -848,6 +849,7 @@ const handler = createMcpHandler((ctx) => {
   registerTelegramTools(server, supabase, caller.userId)
   registerYoutubeTools(server, supabase, caller.userId)
   registerXTools(server, supabase, caller.userId)
+  registerImageTools(server, supabase)
 
   return server
 })

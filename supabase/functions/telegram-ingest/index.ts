@@ -13,6 +13,9 @@
 //                                                         some previews, and fetches its pages through this in Seoul
 //                                                         (../_shared/telegram.ts, relayPages). Not an ingest run: not
 //                                                         recorded in ingest_runs.
+//   POST /functions/v1/telegram-ingest?embed=stockbot/9212
+//                                                      -> relay: one post's embed page ({status, html}), for mcp's
+//                                                         get_post_images (../_shared/images.ts, relayEmbeds). Same rules.
 //
 // The cron sends x-region: ap-northeast-2, so runs (and the relay) fetch from Seoul (log 2026-11-20).
 //
@@ -39,6 +42,7 @@ import { isDue, monitored, refuse, sendTelegram } from '../_shared/ops.ts'
 import Anthropic from 'npm:@anthropic-ai/sdk@1.5.0'
 import { channelAlerts } from './alerts.ts'
 import { GATE_MAX, gateBatch, type GateSummary, refreshUsSymbols } from './gating.ts'
+import { directEmbed } from '../_shared/images.ts'
 import { POLL_CONCURRENCY, pollChannels, POLL_DEADLINE_MS } from './polling.ts'
 
 const INGEST_SECRET = Deno.env.get('INGEST_SECRET')!
@@ -166,10 +170,22 @@ async function relayPage(params: URLSearchParams): Promise<Response> {
   return Response.json(await directPage(channel, before ? Number(before) : undefined))
 }
 
+// The embed relay (see the top): only "<channel>/<id>"; it fetches that post's t.me embed page, nothing else.
+async function relayEmbed(params: URLSearchParams): Promise<Response> {
+  const raw = params.get('embed') ?? ''
+  const [ch, id] = raw.split('/')
+  const channel = channelName(ch ?? '')
+  if (!channel || channel !== ch.toLowerCase() || !/^\d{1,12}$/.test(id ?? '') || raw.split('/').length !== 2) {
+    return Response.json({ error: 'embed: <channel>/<message id>' }, { status: 400 })
+  }
+  return Response.json(await directEmbed()(channel, Number(id)))
+}
+
 Deno.serve((req) => {
   const params = new URL(req.url).searchParams
-  if (!params.has('page')) return ingest(req)
+  const relay = params.has('page') ? relayPage : params.has('embed') ? relayEmbed : null
+  if (!relay) return ingest(req)
   const denied = refuse(req, INGEST_SECRET)
   if (denied) return denied
-  return relayPage(params).catch((e) => Response.json({ error: (e as Error).message }, { status: 502 }))
+  return relay(params).catch((e) => Response.json({ error: (e as Error).message }, { status: 502 }))
 })
