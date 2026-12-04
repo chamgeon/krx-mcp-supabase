@@ -272,14 +272,26 @@ export async function transcriptBatch(supabase: SupabaseClient, source: Transcri
 // ---- Channels people add (mcp: add_youtube_channel) ----
 
 /**
- * A channel id from what people paste: a channel id (UC…), a youtube.com/channel/UC… link, or an @handle (or its
+ * A channel id from what people paste: a channel id (UC…), a youtube.com/channel/UC… link, an @handle (or its
  * youtube.com/@handle link), which is looked up on the channel's page (its canonical link names the channel id; the
- * page loads from Supabase's regions, checked 2026-11-20). Null when it isn't one of these, or the handle doesn't exist.
+ * page loads from Supabase's regions, checked 2026-11-20), or a video link (watch?v=, youtu.be/, shorts/, live/,
+ * embed/), whose channel comes from YouTube's public oEmbed (author_url: the channel's @handle link). Null when it
+ * isn't one of these, or the handle or video doesn't exist.
  */
 export async function resolveChannel(input: string, fetcher: typeof fetch = fetch): Promise<string | null> {
-  const s = input.trim()
+  let s = input.trim()
   const id = s.match(/(?:^|\/channel\/)(UC[A-Za-z0-9_-]{22})(?:$|[/?#])/)
   if (id) return id[1]
+  const video = videoIdOf(s)
+  if (video) {
+    const res = await fetcher(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/watch?v=${video}`)}`)
+    if (res.status === 404 || res.status === 400 || res.status === 401) return null // no such video, or private
+    if (!res.ok) throw new Error(`youtube oembed for ${video}: HTTP ${res.status}`)
+    const author = String((await res.json()).author_url ?? '')
+    const byId = author.match(/\/channel\/(UC[A-Za-z0-9_-]{22})/)
+    if (byId) return byId[1]
+    s = author
+  }
   const handle = s.match(/^(?:https?:\/\/)?(?:(?:www|m)\.)?(?:youtube\.com\/)?@([^/?#\s]+)/)
   if (!handle) return null
   const res = await fetcher(`https://www.youtube.com/@${encodeURIComponent(decodeURIComponent(handle[1]))}`, {
@@ -290,6 +302,13 @@ export async function resolveChannel(input: string, fetcher: typeof fetch = fetc
   const html = await res.text()
   return html.match(/<link rel="canonical" href="https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{22})"/)?.[1] ??
     html.match(/"channelId":"(UC[A-Za-z0-9_-]{22})"/)?.[1] ?? null
+}
+
+/** The video id in a YouTube video link (watch?v=, youtu.be/, shorts/, live/, embed/), else null. */
+export function videoIdOf(input: string): string | null {
+  const s = input.trim()
+  return s.match(/^(?:https?:\/\/)?(?:(?:www|m|music)\.)?youtube\.com\/(?:watch\?(?:[^#]*&)?v=|shorts\/|live\/|embed\/)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/)?.[1] ??
+    s.match(/^(?:https?:\/\/)?youtu\.be\/([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/)?.[1] ?? null
 }
 
 // ---- Reading transcripts in parts (mcp: get_youtube_transcript) ----

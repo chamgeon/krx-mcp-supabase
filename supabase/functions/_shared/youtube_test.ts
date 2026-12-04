@@ -3,7 +3,7 @@
 
 import { assert, assertEquals, assertRejects } from 'jsr:@std/assert@1.0.19'
 import {
-  alertingFailures, BACKFILL_VIDEOS, clock, fetchFeed, FEED_ATTEMPTS, entriesToStore, type FeedEntry, GIVE_UP_AFTER_MS, guessLanguage, outcomeOf, parseFeed, resolveChannel, RETRY_MINUTES,
+  alertingFailures, BACKFILL_VIDEOS, clock, fetchFeed, FEED_ATTEMPTS, entriesToStore, type FeedEntry, GIVE_UP_AFTER_MS, guessLanguage, outcomeOf, parseFeed, resolveChannel, RETRY_MINUTES, videoIdOf,
   type Segment, transcriptMatches, transcriptPart,
 } from './youtube.ts'
 import { NetworkError } from './net.ts'
@@ -233,4 +233,38 @@ Deno.test('resolveChannel: ids and links directly, @handles from the channel pag
   assertEquals(calls.at(-1), `https://www.youtube.com/@${encodeURIComponent('기릿의주식노트')}`)
   assertEquals(await resolveChannel('@missing', page), null)
   assertEquals(await resolveChannel('just some words', page), null)
+})
+
+Deno.test('videoIdOf: watch, youtu.be, shorts, live and embed links; not channel links or bare words', () => {
+  const v = 'QhyMssYKyL4'
+  for (const s of [
+    `https://www.youtube.com/watch?v=${v}`, `youtube.com/watch?feature=share&v=${v}&t=42s`, `m.youtube.com/watch?v=${v}`,
+    `https://youtu.be/${v}?si=abc`, `https://www.youtube.com/shorts/${v}`, `youtube.com/live/${v}`, `youtube.com/embed/${v}`,
+  ]) assertEquals(videoIdOf(s), v, s)
+  for (const s of ['@futuresnow', 'https://www.youtube.com/channel/UC_JJ_NhRqPKcIOj5Ko3W_3w', v, `youtube.com/watch?v=${v}x`]) {
+    assertEquals(videoIdOf(s), null, s)
+  }
+})
+
+Deno.test('resolveChannel: a video link goes through oEmbed to the channel\'s @handle, then its page', async () => {
+  const id = 'UC_JJ_NhRqPKcIOj5Ko3W_3w'
+  const calls: string[] = []
+  const web = ((url: string) => {
+    calls.push(url)
+    if (url.includes('/oembed')) {
+      if (url.includes('missingVid0')) return Promise.resolve(new Response('Not Found', { status: 404 }))
+      const author = url.includes('byIdVideo00') ? `https://www.youtube.com/channel/${id}` : 'https://www.youtube.com/@blueoak1004'
+      return Promise.resolve(Response.json({ author_name: '시황맨TV', author_url: author }))
+    }
+    return Promise.resolve(new Response(`<html><link rel="canonical" href="https://www.youtube.com/channel/${id}"></html>`))
+  }) as unknown as typeof fetch
+  assertEquals(await resolveChannel('https://youtu.be/QhyMssYKyL4?si=x', web), id)
+  assertEquals(calls, [
+    `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent('https://www.youtube.com/watch?v=QhyMssYKyL4')}`,
+    'https://www.youtube.com/@blueoak1004',
+  ])
+  calls.length = 0
+  assertEquals(await resolveChannel('https://www.youtube.com/shorts/byIdVideo00', web), id)
+  assertEquals(calls.length, 1) // author_url already names the channel id
+  assertEquals(await resolveChannel('https://www.youtube.com/watch?v=missingVid0', web), null)
 })

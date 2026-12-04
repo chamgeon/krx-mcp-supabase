@@ -249,6 +249,11 @@ What was done and why. Oldest first; new entries go at the bottom.
   or takes `language`. Given for a collected channel, it replaces the channel's language and retries its waiting
   videos now. `list_youtube_channels` shows `transcript_language`.
 
+## 2026-12-04 — YouTube: add a channel from a video link
+- Users paste the video they're watching, not the channel. `resolveChannel` now takes watch?v=, youtu.be/,
+  shorts/, live/ and embed/ links: YouTube's public oEmbed gives the video's `author_url` (the channel's @handle
+  link), then the existing handle lookup. 2 fetches, no key. Missing or private video → "not a YouTube channel".
+
 ## Open
 - Cold calls: a cold Mumbai worker costs ~+540 ms, of which the boot is ~110 ms. After a few days of calls with ids,
   `deno task cold-report --hours 96`, then time the token check (it fetches the auth keys on a worker's first

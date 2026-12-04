@@ -63,7 +63,7 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
     } catch (e) {
       return { error: `could not look up ${s}: ${(e as Error).message}` }
     }
-    if (!id) return { error: `not a YouTube channel: ${s} (pass an @handle, a channel link, or a UC… channel id)` }
+    if (!id) return { error: `not a YouTube channel: ${s} (pass an @handle, a channel link, a video link, or a UC… channel id)` }
     const { data } = await step('yt_channel', supabase.from('youtube_channels').select('channel_id').eq('channel_id', id))
     return { id, collected: !!data?.length }
   }
@@ -175,9 +175,10 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
         'upload) and follows it for the current user. Transcripts arrive within about 10 minutes of a video being ' +
         'stored, once YouTube has captions for it, in the channel\'s language: guessed from its titles (Korean, ' +
         'Japanese, else English) unless given. Pass language for a channel in another language, or to correct a ' +
-        'collected channel whose transcripts never arrive. Accepts an @handle, a channel link, or a UC… id.',
+        'collected channel whose transcripts never arrive. Accepts an @handle, a channel link, a link to any of its ' +
+        'videos, or a UC… id.',
       inputSchema: z.object({
-        channel: z.string().min(1).describe('@handle, https://www.youtube.com/@handle, or a UC… channel id'),
+        channel: z.string().min(1).describe('@handle, https://www.youtube.com/@handle, a video link (watch?v=…, youtu.be/…, shorts/…), or a UC… channel id'),
         language: z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/).optional()
           .describe('the language the channel speaks, as an ISO 639-1 code (ko, en, ja, zh…); default: guessed'),
       }),
@@ -237,7 +238,7 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
         "Adds and/or removes YouTube channels from the current user's followed list (channel titles of collected " +
         'channels work too). A channel not collected yet is added first. Removing only unfollows; collection continues.',
       inputSchema: z.object({
-        add: z.array(z.string()).max(20).optional().describe('channels to follow: @handle, link, UC… id, or a collected channel\'s title'),
+        add: z.array(z.string()).max(20).optional().describe('channels to follow: @handle, channel or video link, UC… id, or a collected channel\'s title'),
         remove: z.array(z.string()).max(20).optional().describe('channels to unfollow'),
       }),
     },
