@@ -58,7 +58,8 @@ export function expectedRuns(dow: number): Record<string, number> {
     'market-ingest-bonds': prevWeekday ? 1 : 0, // 30 9 * * 1-5: yesterday 09:30 UTC
     'market-ingest-global': 144, // 7-57/10 * * * *
     'market-ingest-live': (prevWeekday ? 96 : 0) + (weekday ? 108 : 0), // 1-59/5 0-16 * * 1-5: yesterday 09–16, today 00–08
-    'market-ingest-us': prevWeekday ? 108 : 0, // 3-58/5 13-21 * * 1-5: yesterday 13–21
+    // 3-58/5 8-23 * * 1-5: yesterday 09–23, today 08; and -late, 3-58/5 0 * * 2-6: today 00
+    'market-ingest-us': (prevWeekday ? 192 : 0) + (weekday ? 12 : 0),
     'pipeline-report': 1, // 0 9 * * *: yesterday's report (ok = it was sent)
     'telegram-ingest': 288, // */5 * * * *
     'x-ingest': 288, // 4-59/5 * * * *
@@ -168,7 +169,8 @@ export function youtubeReport(runs: Run[], pending?: { count: number; oldest: st
  *   market-ingest-live   every 5 min 09:01–01:56 KST Mon–Fri: in the window unless today is Sunday (Saturday's window
  *                        still holds Friday night's runs)
  *   market-ingest-bonds  18:30 KST Mon–Fri: in the window when yesterday was a weekday
- *   market-ingest-us     every 5 min 22:03–06:58 KST, US weekdays: in the window when yesterday was a weekday
+ *   market-ingest-us     every 5 min 17:03–09:58 KST, US weekdays: expected when yesterday was a weekday (on
+ *                        Monday only its 17:00 KST hour is in the window: not required)
  *   market-ingest-global every 10 min, every day: always in the window
  * One ✅ line when every expected job ran with at least one success; otherwise ❌ naming each one that didn't run, or
  * ran without a single success (its failures are also in the failed-runs list). Null when none was expected or ran.

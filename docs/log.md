@@ -277,6 +277,68 @@ What was done and why. Oldest first; new entries go at the bottom.
   The CDN files are fetched from Mumbai directly: works in production. X: collected posts only (stored links).
 - Embed-page fixtures are gitignored like the others: `deno task fixtures embed`; without them those tests skip.
 
+## 2026-12-04 — Telegram groups can't be collected
+- @hanaguru (채널전략팀 [하나증권 리서치], 765 members) was refused: it's a group, and Telegram gives groups no
+  t.me/s web preview (t.me/s/hanaguru → 302), public or not. t.me/<name> says "members" for a group, "subscribers"
+  for a channel. Reading one would need the Telegram API with a member account (MTProto): not worth it for now.
+- `add_telegram_channel`'s no-preview error and description now name groups, and point to a linked channel.
+
+## 2026-12-04 — Corpus search, experiment step 0: the test set for chunk size
+- `scripts/corpus_exp.ts` (`deno task corpus …`), data in `experiments/corpus/`. Snapshot 2026-12-04 05:20 UTC:
+  3,973 Telegram posts and 671 X posts outside noise, 98 transcripts → 4,742 Markdown documents.
+- Judging units: a post ≤ 280 characters is one; longer posts are cut at paragraphs and bullets (≤ 280); transcripts
+  in 30 s windows. 33,341 units. Chunks are unions of whole units: s300 / s600 / s1200 (transcripts 1 / 2 / 4 min)
+  → 20.5k / 11.4k / 7.5k chunks.
+- 50 queries: 15 logged (the retry pairs, concept searches; their `since` kept), 25 Sonnet-written from a passage of
+  a long document (13 transcripts, 12 long Telegram posts; Korean questions, cross-lingual, keywords), 10 filtered
+  (a stock and a week).
+- Pool: top 30 of substring, trigram, ticker filter and voyage-4 at each size (via MongoDB Atlas: `MONGODB_API_KEY`,
+  9M tokens of the 200M free) → 9,327 units, judged by Sonnet 5.5 (0 / 1 / 2) for $5.73.
+- Checks: every written query's source passage and every filtered query's source post was pooled and judged
+  relevant. 초전도 has no relevant post in its period (none mentions it): it's left out of scoring.
+- Transcripts are 2% of documents but 54% of the text and ~half of the units, pool and relevant units. Per
+  character they carry about half as much (grade-2 units per 1k chars: Telegram 0.93, X 1.41, YouTube 0.54; filler
+  words 5.6% vs 0.4%).
+
+## 2026-12-04 — Corpus search, experiment step 1: chunk size → 600 characters (tentative)
+- One size for every source: transcripts are now cut by characters too (30 s units merged up to the size, like
+  posts), not by time (a "1-minute" chunk ran 150–1,300 characters). Re-embedded (9M free tokens); re-pooled to the
+  biggest budget's depth; 2,222 newly seen units judged ($1.48; Sonnet total $7.38 so far).
+- Metric: unit recall at a reading budget (3k / 6k / 12k characters; 6k ≈ what one search_telegram call returns
+  today: 10–18 KB), mean over 49 queries. Each result's metadata counts against the budget (channel, time, link, a
+  video's title, ≤ 5 stocks: ~160–230 characters): without it, small chunks show their extra results for free.
+- Result (any relevant / grade 2): 6k: 300 → 33.5 / 48.7, 600 → 33.4 / 48.8, 1,200 → 33.3 / 44.3; 600 is best or
+  tied at 3k and 12k too. Without the metadata cost 300 led by ~3 points; with a flat 150 it tied 600. Every size
+  reads 94–99% of the budget. Posts and transcripts agree (checked separately).
+- 600 for the tie-breaks the metric can't see: more context around each hit, fewer fragments per result list,
+  13k chunks vs 23k (rows, and step 3's summary calls). 600 characters ≈ 330 voyage tokens (corpus: 1.8 characters
+  a token). 28% of Telegram posts are over 600 (76% of the text); split posts give a median of 2 chunks.
+- From step 2 on, labels are per chunk: changing the size later means judging step 2 again.
+- Seen in samples: post chunks hold one or two complete items; transcript chunks hold 0–3 facts among filler,
+  Korean auto-captions garble names (헤맥, 윤나일), and YouTube has no gate (a CNN Epstein segment, ad reads are in
+  the corpus). Posts are all gated (noise left out).
+- To decide (2026-12-05): (1) one pipeline for posts and transcripts, or per type (and filings later)? (2) freeze
+  600 for good? (3) budgets and chunk size in tokens rather than characters (Korean packs ~2× the information of
+  English per character)? (4) with dense 600-character chunks, are context summaries worth it?
+- Decided: (3) yes. Step 1 is re-run in tokens (Claude's, as the caller pays them): sizes 150 to 700 tokens in steps
+  of 50 (12 sizes, ~36M free Voyage tokens), budgets and each result's metadata in tokens, budgets from today's
+  search responses converted to tokens. Read the curve's shape with a paired bootstrap interval (49 queries can't
+  separate neighbours 50 tokens apart); among sizes within noise of the best, the largest. The units and labels
+  stay; the winner is then frozen for good.
+
+## 2026-12-05 — US pre-market and after-hours prices
+- Yahoo's quote() answer already had them (`preMarketPrice` / `postMarketPrice` and times); we stored only the regular
+  session. `us_quotes` gets `ext_session` / `ext_price` / `ext_time`: the newer of the two that traded after the
+  regular session's last trade, null during the session. `get_us_quote` returns it as `extended`, with its change from
+  the regular price (12-04: NVDA closed 138.81, after-hours 133.63, −3.7%).
+- `market-ingest-us` now runs 08–23 UTC Mon–Fri plus 00 UTC Tue–Sat (`market-ingest-us-late`): pre-market to the end
+  of after-hours, 04:00–20:00 ET, in winter and summer time. 204 runs a weekday instead of 108; the report expects it.
+- Korea's daytime (10:00–18:00 KST in winter) is the US overnight session (20:00–04:00 ET, 주간거래), not pre-market.
+  Yahoo doesn't have it: 1-minute chart bars with pre/post over 4 days (NVDA, TSLA, QQQ) stop at 19:59 and start at
+  04:00 ET, and the quote has no overnight field. Then the after-hours price stays, with its time.
+- Overnight prices, if wanted: KIS 주간거래 quotes (exchange codes BAQ / BAY / BAA, untested; one call a ticker, so
+  the fixed ETFs and recent mentions only), or Nasdaq / S&P futures (NQ=F, ES=F on Yahoo, nearly 24 h).
+
 ## Open
 - Cold calls: a cold Mumbai worker costs ~+540 ms, of which the boot is ~110 ms. After a few days of calls with ids,
   `deno task cold-report --hours 96`, then time the token check (it fetches the auth keys on a worker's first

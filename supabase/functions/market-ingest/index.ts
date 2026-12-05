@@ -9,7 +9,8 @@
 //   POST /functions/v1/market-ingest?set=global  -> Yahoo Finance: gold and silver futures, Bitcoin (market_quotes)
 //
 // Called by pg_cron (sql/cron.example.sql): `live` every 5 min 09:00–02:00 KST on weekdays (the Seoul FX session),
-// `bonds` at 18:30 KST on weekdays, `us` every 5 min 22:00–06:55 KST on US weekdays, `global` every 10 min every day.
+// `bonds` at 18:30 KST on weekdays, `us` every 5 min 17:00–09:55 KST on US weekdays
+// (pre-market to the end of after-hours), `global` every 10 min every day.
 // Protected by the x-ingest-secret header. Each set is recorded as its own job (market-ingest-live / -bonds / -us /
 // -global). KIS symbols are fetched one by one, so one failing symbol doesn't stop the others; the run then fails (500)
 // and names it, and the alert goes out as for other jobs. Yahoo is one call per 1,000 symbols: a failed call fails the

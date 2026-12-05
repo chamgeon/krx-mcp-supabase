@@ -4,7 +4,7 @@
 // Run from the repo root: deno task test
 
 import { assertEquals } from 'jsr:@std/assert@1.0.19'
-import { cleanupLooksRight, FIXED_ETFS, GLOBAL, marketQuoteOf, toYahoo, trackedTickers, US_INDICES, US_YIELDS, usQuoteOf } from './us.ts'
+import { cleanupLooksRight, extendedOf, FIXED_ETFS, GLOBAL, marketQuoteOf, toYahoo, trackedTickers, US_INDICES, US_YIELDS, usQuoteOf } from './us.ts'
 
 const FILE = new URL('./fixtures/yahoo_quote_20261126_1426.json', import.meta.url)
 const HAVE = (() => {
@@ -74,6 +74,24 @@ Deno.test('market time as Date, epoch seconds or ISO string; no price or time = 
   assertEquals(usQuoteOf({ regularMarketTime: new Date() }, 'X', 'etf'), null)
   assertEquals(usQuoteOf({ regularMarketPrice: 10 }, 'X', 'etf'), null)
   assertEquals(marketQuoteOf(undefined, US_INDICES[0], 'index'), null)
+})
+
+Deno.test('extended hours: the newest pre/post trade after the regular close; none during the session', () => {
+  // NVDA at 12-05 10:00 KST (Yahoo, CLOSED): closed 12-04 at 138.81, after-hours 133.63 until 20:00 ET
+  const close = new Date('2026-12-04T21:00:01Z')
+  const nvda = {
+    regularMarketPrice: 138.81, regularMarketPreviousClose: 140.2, regularMarketTime: close, marketState: 'CLOSED',
+    postMarketPrice: 133.63, postMarketTime: new Date('2026-12-05T00:59:59Z'),
+  }
+  assertEquals(usQuoteOf(nvda, 'NVDA', 'mentioned')!.ext_price, 133.63)
+  assertEquals(extendedOf(nvda, close), { ext_session: 'post', ext_price: 133.63, ext_time: '2026-12-05T00:59:59.000Z' })
+  // the next morning's pre-market (epoch seconds) is newer than last night's after-hours: it wins
+  const pre = { ...nvda, marketState: 'PRE', preMarketPrice: 135.104999, preMarketTime: 1796731200 } // 12-08 12:00 UTC
+  assertEquals(extendedOf(pre, close), { ext_session: 'pre', ext_price: 135.105, ext_time: '2026-12-08T12:00:00.000Z' })
+  // in the session: this morning's pre-market and last night's after-hours both traded before the last regular trade
+  const open = { ...pre, marketState: 'REGULAR', regularMarketTime: new Date('2026-12-08T15:00:00Z') }
+  assertEquals(usQuoteOf(open, 'NVDA', 'mentioned')!.ext_session, null)
+  assertEquals(extendedOf({ regularMarketPrice: 1 }, close), { ext_session: null, ext_price: null, ext_time: null })
 })
 
 Deno.test('cleanupLooksRight: a few quotes leave each day; most of them at once, or a half-found list, is refused', () => {

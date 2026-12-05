@@ -28,10 +28,12 @@
 --               into market_quotes (one row per symbol, overwritten).
 --   market-ingest  ?set=bonds  18:30 KST  (09:30 UTC)  Mon–Fri
 --               국고채 1/3/5/10/20/30년 yields, the day's final value.
---   market-ingest  ?set=us  every 5 min (3 min after kis-ingest), 22:03–06:58 KST  (13–21 UTC)  Mon–Fri
+--   market-ingest  ?set=us  every 5 min (3 min after kis-ingest), 17:03–09:58 KST  (08–23 UTC Mon–Fri, and
+--               00 UTC Tue–Sat: market-ingest-us-late, the last after-hours hour in winter)
 --               Yahoo Finance: US indices and Treasury yields (market_quotes), and the US tickers mentioned in posts
---               in the last 90 days plus fixed ETFs (us_quotes). Covers the US session in both winter (23:30–06:00 KST)
---               and summer time (22:30–05:00 KST); off-session runs just rewrite the last close.
+--               in the last 90 days plus fixed ETFs (us_quotes), with their pre-market / after-hours trade. Covers
+--               pre-market to the end of after-hours (04:00–20:00 ET) in both winter (18:00–10:00 KST) and summer time
+--               (17:00–09:00 KST); off-session runs just rewrite the last values.
 --   market-ingest  ?set=global  every 10 min (7 min past), daily
 --               Yahoo Finance: gold and silver (COMEX front-month futures) and Bitcoin, into market_quotes.
 --   pipeline-report  18:00 KST          (09:00 UTC)              daily
@@ -192,7 +194,20 @@ select cron.schedule(
 
 select cron.schedule(
   'market-ingest-us',
-  '3-58/5 13-21 * * 1-5',
+  '3-58/5 8-23 * * 1-5',
+  $$
+  select net.http_post(
+    url := 'https://<PROJECT_REF>.supabase.co/functions/v1/market-ingest?set=us',
+    headers := jsonb_build_object('Content-Type', 'application/json', 'x-region', 'ap-northeast-2', 'x-ingest-secret', '<INGEST_SECRET>'),
+    body := '{}'::jsonb,
+    timeout_milliseconds := 60000
+  );
+  $$
+);
+
+select cron.schedule(
+  'market-ingest-us-late',
+  '3-58/5 0 * * 2-6',
   $$
   select net.http_post(
     url := 'https://<PROJECT_REF>.supabase.co/functions/v1/market-ingest?set=us',
@@ -230,4 +245,5 @@ select cron.schedule(
 --               select cron.unschedule('market-ingest-live');
 --               select cron.unschedule('market-ingest-bonds');
 --               select cron.unschedule('market-ingest-us');
+--               select cron.unschedule('market-ingest-us-late');
 --               select cron.unschedule('market-ingest-global');

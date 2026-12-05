@@ -384,7 +384,7 @@ test('get_market_overview: KR / US indices, KRW/USD and yields with changes; emp
   }
 })
 
-test('get_us_quote: stored quotes with change; $/lowercase/BRK-B accepted; not tracked vs unknown', async () => {
+test('get_us_quote: stored quotes with change and after-hours; $/lowercase/BRK-B accepted; not tracked vs unknown', async () => {
   const T = ['ZZTA', 'ZZT.B', 'ZZTC'] // test-only tickers: two quoted, one listed but untracked
   await admin.from('us_quotes').delete().in('ticker', T)
   await admin.from('us_symbols').delete().in('ticker', T)
@@ -395,7 +395,10 @@ test('get_us_quote: stored quotes with change; $/lowercase/BRK-B accepted; not t
     low: prev, volume: 1000, market_cap: 5e9, market_state: 'CLOSED', market_time: '2026-11-25T21:00:01Z',
     value_date: '2026-11-25', delay_min: delay, tracked_because: 'mentioned', fetched_at: '2026-11-26T05:00:00Z',
   })
-  const ins = await admin.from('us_quotes').insert([row('ZZTA', 149.3, 155.38, 15), row('ZZT.B', 579.32, 577.21, 20)])
+  const ins = await admin.from('us_quotes').insert([
+    { ...row('ZZTA', 149.3, 155.38, 15), ext_session: 'post', ext_price: 143.73, ext_time: '2026-11-26T00:59:59Z' },
+    row('ZZT.B', 579.32, 577.21, 20),
+  ])
   if (ins.error) throw new Error(ins.error.message)
   try {
     const r = await call('get_us_quote', { tickers: ['$zzta', 'ZZT-B', 'ZZTC', 'NOPE1', 'zzta'] })
@@ -404,6 +407,9 @@ test('get_us_quote: stored quotes with change; $/lowercase/BRK-B accepted; not t
       [r.quotes[0].price, r.quotes[0].change, r.quotes[0].change_pct, r.quotes[0].delay_min, r.quotes[0].traded_at, r.quotes[0].as_of],
       [149.3, -6.08, -3.91, 15, '2026-11-26 06:00 KST', '2026-11-26 14:00 KST'],
     )
+    // after-hours: its change is from the regular-session price; none stored = null
+    assertEquals(r.quotes[0].extended, { session: 'after-hours', price: 143.73, change: -5.57, change_pct: -3.73, traded_at: '2026-11-26 09:59 KST' })
+    assertEquals(r.quotes[1].extended, null)
     assertEquals([r.not_tracked, r.unknown], [['ZZTC'], ['NOPE1']])
     const all = await call('get_us_quote', { tickers: ['ZZTA'] })
     assertEquals([all.quotes.length, all.not_tracked, all.note], [1, undefined, undefined])

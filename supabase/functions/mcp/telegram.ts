@@ -208,8 +208,9 @@ export function registerTelegramTools(server: McpServer, supabase: SupabaseClien
       if (!page) {
         return {
           ok: false,
-          error: `t.me/${name} has no public web preview: it doesn't exist, is private, or the owner turned the preview ` +
-            'off. Only public channels can be collected.',
+          error: `t.me/${name} has no public web preview: it doesn't exist, is private, is a group (groups never have ` +
+            'one, even public ones; t.me/<name> shows "members" for a group, "subscribers" for a channel), or the owner ' +
+            'turned the preview off. Only public channels can be collected; a group\'s linked channel, if it has one, can.',
         }
       }
       const { error } = await step('channel_insert', supabase.from('telegram_channels').insert({ username: name, title: page.title, added_by: userId }))
@@ -291,7 +292,8 @@ export function registerTelegramTools(server: McpServer, supabase: SupabaseClien
         'deployment and returns ' +
         `its latest posts. About ${BACKFILL_DAYS} days of older posts are collected in the background right after ` +
         '(usually under a minute; get_telegram_feed and search_telegram say when a channel is still filling). After ' +
-        'this the channel is polled automatically. Private channels and channels with the preview turned off cannot be added. Accepts @name, ' +
+        'this the channel is polled automatically. Private channels, groups (public or not) and channels with the preview ' +
+        'turned off cannot be added. Accepts @name, ' +
         'name, or a t.me link.',
       inputSchema: z.object({ channel: z.string().min(1).describe('@name, name, or https://t.me/name') }),
     },

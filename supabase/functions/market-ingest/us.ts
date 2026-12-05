@@ -55,8 +55,8 @@ const nyDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', 
 const round = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(d)) : null)
 // deno-lint-ignore no-explicit-any
 type YQuote = Record<string, any>
-const timeOf = (q: YQuote): Date | null => {
-  const t = q.regularMarketTime
+const timeOf = (q: YQuote, field = 'regularMarketTime'): Date | null => {
+  const t = q[field]
   if (t == null) return null
   const d = t instanceof Date ? t : new Date(typeof t === 'number' ? t * (t < 1e12 ? 1000 : 1) : t)
   return Number.isNaN(d.getTime()) ? null : d
@@ -81,9 +81,26 @@ export type UsQuote = {
   price: number; prev_close: number | null; open: number | null; high: number | null; low: number | null
   volume: number | null; market_cap: number | null; market_state: string | null; market_time: string
   value_date: string; delay_min: number | null; tracked_because: 'mentioned' | 'etf'
+  ext_session: 'pre' | 'post' | null; ext_price: number | null; ext_time: string | null
 }
 
-/** A Yahoo quote of a stock / ETF as a us_quotes row; null without a price or time. */
+/**
+ * The newest pre-market or after-hours trade made after the regular session's last trade `regular`, or nulls. During
+ * the session both are older (this morning's pre-market) and are left out; after the close the after-hours trade
+ * counts, and the next morning the pre-market one once it is newer.
+ */
+export function extendedOf(q: YQuote, regular: Date): Pick<UsQuote, 'ext_session' | 'ext_price' | 'ext_time'> {
+  let best: { session: 'pre' | 'post'; price: number; t: Date } | null = null
+  for (const session of ['pre', 'post'] as const) {
+    const price = round(q[`${session}MarketPrice`], 4)
+    const t = timeOf(q, `${session}MarketTime`)
+    if (price == null || !t || t <= regular) continue
+    if (!best || t > best.t) best = { session, price, t }
+  }
+  return best ? { ext_session: best.session, ext_price: best.price, ext_time: best.t.toISOString() } : { ext_session: null, ext_price: null, ext_time: null }
+}
+
+/** A Yahoo quote of a stock / ETF as a us_quotes row, with its pre-market or after-hours trade; null without a price or time. */
 export function usQuoteOf(q: YQuote | undefined, ticker: string, because: 'mentioned' | 'etf'): UsQuote | null {
   const price = round(q?.regularMarketPrice, 4)
   const t = q && timeOf(q)
@@ -95,6 +112,7 @@ export function usQuoteOf(q: YQuote | undefined, ticker: string, because: 'menti
     high: round(q!.regularMarketDayHigh, 4), low: round(q!.regularMarketDayLow, 4),
     volume: int(q!.regularMarketVolume), market_cap: int(q!.marketCap), market_state: q!.marketState ?? null,
     market_time: t.toISOString(), value_date: nyDate.format(t), delay_min: int(q!.exchangeDataDelayedBy), tracked_because: because,
+    ...extendedOf(q!, t),
   }
 }
 

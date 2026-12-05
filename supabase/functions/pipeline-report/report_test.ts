@@ -49,7 +49,8 @@ const fullDay: Run[] = [
   ...every('youtube-ingest', '2026-11-16T09:02:00Z', 5, 288, (i) => yt(i < 1 ? 2 : 0, { fetched: i < 2 ? 1 : 0 }).summary),
   ...every('market-ingest-live', '2026-11-16T09:01:00Z', 5, 96), ...every('market-ingest-live', '2026-11-17T00:01:00Z', 5, 108),
   ...every('market-ingest-bonds', '2026-11-16T09:30:00Z', 60, 1),
-  ...every('market-ingest-us', '2026-11-16T13:03:00Z', 5, 108, () => ({ stored: 651 })),
+  ...every('market-ingest-us', '2026-11-16T09:03:00Z', 5, 192, () => ({ stored: 651 })),
+  ...every('market-ingest-us', '2026-11-17T08:03:00Z', 5, 12, () => ({ stored: 651 })),
   ...every('market-ingest-global', '2026-11-16T09:07:00Z', 10, 144),
   ...every('pipeline-report', '2026-11-16T09:00:01Z', 60, 1, () => ({ sent: true })),
 ]
@@ -78,8 +79,8 @@ Deno.test('a healthy trading day', () => {
     '✅ Telegram: 288 polls, 5 new posts, newest 11-17 17:40',
     '✅ X: 288 polls, 4 new posts from 5 accounts, newest 11-17 15:10',
     '✅ YouTube: 288 polls, 2 new videos, 2 transcripts fetched',
-    '✅ Markets: KR 204 runs, last 17:56; KR bonds 18:30; US 108 runs, last 06:58, 651 stocks; gold/silver/BTC 144 runs, last 17:57',
-    '✅ Schedule: 1,328 of 1,328 scheduled runs ok',
+    '✅ Markets: KR 204 runs, last 17:56; KR bonds 18:30; US 204 runs, last 17:58, 651 stocks; gold/silver/BTC 144 runs, last 17:57',
+    '✅ Schedule: 1,424 of 1,424 scheduled runs ok',
     '✅ No failed runs since yesterday 18:00',
   ].join('\n'))
 })
@@ -94,7 +95,7 @@ Deno.test('schedule: a job that stopped, or fails most runs, is flagged; the exp
   assertStringIncludes(scheduleReport(refused, END, 2), 'youtube-ingest 204 of 288 ok, last ok 11-17 10:57')
   // weekends: no KR/US sets on Sunday, Friday night's runs on Saturday, no bonds/US on Monday
   assertEquals([0, 1, 6].map((d) => expectedRuns(d)['market-ingest-live']), [0, 108, 96])
-  assertEquals([0, 1, 6].map((d) => expectedRuns(d)['market-ingest-us']), [0, 0, 108])
+  assertEquals([0, 1, 2, 6].map((d) => expectedRuns(d)['market-ingest-us']), [0, 12, 204, 192])
 })
 
 Deno.test('X: polls, posts, accounts; a day without a new post is flagged; a job that never ran or never succeeded', () => {

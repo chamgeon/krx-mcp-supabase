@@ -775,9 +775,12 @@ const handler = createMcpHandler((ctx) => {
     {
       title: '미국 주식·ETF 시세',
       description:
-        'Latest stored quote of up to 20 US stocks or ETFs (Yahoo Finance, refreshed every 5 minutes during the US ' +
-        'session, ~22:00–07:00 KST): price, previous close, change and % change, day open/high/low, volume, market cap, ' +
-        'market state (PRE, REGULAR, POST, CLOSED) and when the price was traded. Quotes are delayed by delay_min ' +
+        'Latest stored quote of up to 20 US stocks or ETFs (Yahoo Finance, refreshed every 5 minutes from pre-market to ' +
+        'the end of after-hours, ~17:00–10:00 KST): regular-session price, previous close, change and % change, day ' +
+        'open/high/low, volume, market cap, market state (PRE, REGULAR, POST, CLOSED) and when the price was traded. ' +
+        '`extended` is the latest pre-market or after-hours trade made after the regular session\'s last trade (null ' +
+        'during the session), with its change from `price`; between 20:00 and 04:00 ET (~10:00–18:00 KST) it is the ' +
+        'last after-hours trade, so check its traded_at. Quotes are delayed by delay_min ' +
         'minutes (Yahoo\'s own figure: usually 15–20 for stocks, 0 or 15 for ETFs). Only tracked tickers have a quote: ' +
         'those mentioned in Telegram or X posts in the last 90 days, plus fixed ETFs (SPY, VOO, QQQ, DIA, IWM, SOXX, SMH, ' +
         'XLK, TLT, GLD, TQQQ, SOXL); others are listed in not_tracked. For a company name, find the ticker with ' +
@@ -791,7 +794,7 @@ const handler = createMcpHandler((ctx) => {
       // Accept $NVDA, nvda, BRK-B (Yahoo's form) as well as BRK.B (us_symbols' form)
       const wanted = [...new Set(tickers.map((t) => t.trim().replace(/^\$/, '').toUpperCase().replace(/-/g, '.')).filter(Boolean))]
       const { data, error } = await step('us_quotes', supabase.from('us_quotes')
-        .select('ticker, name, exchange, quote_type, price, prev_close, open, high, low, volume, market_cap, market_state, market_time, value_date, delay_min, fetched_at')
+        .select('ticker, name, exchange, quote_type, price, prev_close, open, high, low, volume, market_cap, market_state, market_time, value_date, delay_min, ext_session, ext_price, ext_time, fetched_at')
         .in('ticker', wanted))
       if (error) throw new Error(error.message)
       const byTicker = new Map((data ?? []).map((r) => [r.ticker, r]))
@@ -810,6 +813,7 @@ const handler = createMcpHandler((ctx) => {
         const price = Number(r.price)
         const prev = n(r.prev_close)
         const diff = prev == null ? null : price - prev
+        const ext = n(r.ext_price)
         return {
           ticker: r.ticker,
           name: r.name,
@@ -828,6 +832,15 @@ const handler = createMcpHandler((ctx) => {
           value_date: r.value_date,
           traded_at: r.market_time ? kst(r.market_time) : null,
           delay_min: r.delay_min,
+          extended: ext == null || !r.ext_session
+            ? null
+            : {
+              session: r.ext_session === 'pre' ? 'pre-market' : 'after-hours',
+              price: ext,
+              change: Math.round((ext - price) * 100) / 100,
+              change_pct: price ? Math.round(((ext - price) / price) * 10000) / 100 : null,
+              traded_at: r.ext_time ? kst(r.ext_time) : null,
+            },
           as_of: kst(r.fetched_at),
         }
       })

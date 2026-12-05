@@ -101,7 +101,7 @@ to hold up).
   events). Tools: add, follow, list accounts, feed with tags and filters.
 - Details and numbers: log 2026-11-20.
 
-## Phase 4: Hybrid search (design, 2026-12-01; not started)
+## Phase 4: Corpus search (design, 2026-12-01; revised 2026-12-04: experiments first; not started)
 
 **Why: hand-picked events don't scale.** Events (`telegram_events`) are added by the maintainer, and that has three
 problems:
@@ -111,42 +111,85 @@ problems:
 3. events users care about still go missing, because nobody thought to add them.
 
 Search at question time avoids all three: the person asking picks the topic, old posts are searched the same way as
-new ones (nothing is re-tagged), and an event nobody anticipated is found by describing it.
+new ones (nothing is re-tagged), and an event nobody anticipated is found by describing it. **Events are deprecated**
+once search ships (`telegram_events`, the gate's `events`, `list_telegram_events`, the `event` filters).
 
 **The logs agree.** Search today is substring-only (`ilike` per word, newest first, no ranking). Of 35
-`search_telegram` calls (2 users, 11-17 → 11-27), callers retried by hand across languages ("Hunterbrook" →
-"헌터브룩") and with related words ("한한령" → "한중"), and asked for concepts ("엔비디아 악재", "China chips" over
-Korean posts).
+`search_telegram` calls (2 users, 11-17 → 11-27; 54 search calls by 12-04), callers retried by hand across languages
+("Hunterbrook" → "헌터브룩") and with related words ("한한령" → "한중"), and asked for concepts ("엔비디아 악재",
+"China chips" over Korean posts).
 
-**Shape.** Postgres stays the source of truth; embeddings are an index that can be rebuilt from it at any time.
-Two ranked lists merged by RRF:
+**Approach** (notes: Anthropic's contextual retrieval, dnotitia's AKB):
 
-- **meaning:** `pgvector` (0.8.2, available) over chunk embeddings. At ~3,600 posts and 70 transcripts an exact scan
-  is fast enough; an ANN index only when volume asks for it.
-- **exact:** `pg_trgm` ranking (`word_similarity`) on the trigram indexes already there. It handles Hangul and
-  Korean word endings ("수주" scores 0.67 in "수주했다"), unlike a space-split BM25. PGroonga (3.2.5, available)
-  only if the recall test shows the exact side is the weak one.
-- Tickers and codes keep going through the gate's tags (SQL filters), not text matching.
-- Recency: the tools' `since` / `until` first; time decay only if results need it.
+- **One corpus, one tool.** Every source is rendered into one format and searched through `corpus_search`, which
+  replaces the per-source search (`search_telegram`, `get_x_feed`'s `query`, `get_youtube_transcript`'s `query`).
+  Feeds stay as they are: browsing recent posts is a different access path from searching.
+- **Raw vs derived.** The source tables stay the source of truth. The corpus (chunks, context summaries, embeddings)
+  is derived and can be rebuilt from them at any time; changing the chunker, prompt or model means rebuilding it.
+- **Contextual chunks.** Before embedding, each chunk gets a short summary that places it in its document (who
+  posted it, when, what the whole post or video is about), as in Anthropic's contextual retrieval.
+- **Filters for what's exact, not BM25.** Column-like facts are hard filters with a guarantee: source, scope (the
+  caller's subscriptions or everything), channel / account, KR code / US ticker (the gate's checked tags), time range.
+  Meaning goes to embeddings. A lexical side (`pg_trgm`, or BM25 via PGroonga) is kept only if the experiments show it
+  catches what filters and embeddings miss (literal strings that aren't tags: report names, figures).
 
-**Chunks.** One per Telegram / X post (long digests: the gate's existing parts). YouTube: by time window with
-overlap, keeping the timestamps for links (also the start of gating transcripts, a Phase 5 gap).
+**Corpus format.** A document is a post (Telegram, X) or a video (YouTube), rendered as Markdown with YAML
+frontmatter: source, channel / account, time, link, title (videos), tags. It is cut into chunks of a target size
+along its structure (headings, bullets and paragraphs for posts, as the gate's chunker does; time windows with
+timestamps for transcripts), small units merged up to the target. Short posts are one chunk at any size. Each chunk
+row keeps its metadata as columns for filtering: source, document id, chunk number, channel, time, KR codes,
+US tickers, label (noise is never searched), plus its context summary, embedding, and the chunker / prompt / model
+versions that made it.
 
-**Model.** Multilingual (Korean and English mixed, market jargon), callable from an Edge Function. Supabase's
-built-in `gte-small` is English-only: not usable. Candidates compared on the test set below, not on public
-benchmarks.
+Today's text: YouTube 2.7M characters (97 transcripts, median 8k, up to 222k), Telegram 2.3M (4,019 posts outside
+noise, median 273, p90 1.6k, p99 4.1k), X 0.15M (671 posts, median 170). So chunk size mostly affects transcripts
+and the long Telegram digests. The gate's own chunks (8,448, median 79 characters, one bullet each) are for tagging
+and too small to embed; they stay as they are.
 
-### Steps
+### Experiments (before building; scripts in `scripts/`, data in `experiments/`, read-only from production)
 
-1. **Test set first.** The logged `search_telegram` queries (from `tool_calls`), each with the posts that should
-   come back (LLM-drafted, checked by hand). The retry pairs above are the key cases. Record today's recall@k for
-   substring search. (The 2 events' 234 tagged posts are too few to be the test set; usable as extra cases.)
-2. **Embeddings:** a table of chunks (source, source id, chunk no., text span, model, vector), filled at ingest
-   after the gate, plus a one-off backfill. Changing the model = re-embedding, nothing else.
-3. **Search:** the RRF query as a SQL function; a `semantic` mode on the search tools or one cross-source tool
-   (decide with the test results). Substring search stays as it is: predictable, and used for exact names.
-4. **Measure:** recall@k against step 1, per model and with / without the exact side. Ship only if it beats
-   substring search on the retry cases.
+Each step changes one thing, keeps the winner and moves on, on a frozen snapshot of the corpus. Chunk size is fixed
+first, so every later step compares variants over the same chunks. Sonnet writes the questions and judges relevance;
+the baseline embedding model is `voyage-4` (multilingual, 1024 dimensions).
+
+0. **Test set for chunk size.** The corpus snapshot; queries from the logged search calls (`tool_calls`, the retry
+   pairs as key cases), questions written from sampled documents (concepts, paraphrases, Korean ↔ English) and
+   filtered queries (a stock plus a period), weighted towards long documents (~50 are enough here). Long documents
+   are split into **judging units** smaller than any chunk size tested (a paragraph or bullet; ~30 s of transcript);
+   a short post is one unit. The judge labels the units of a pool: the union of several retrievers' top 30
+   (substring, trigram, ticker filter, `voyage-4` at each chunk size), mapped to units. Units the judge never saw
+   are judged when a variant brings them up. No baseline score here.
+1. **Chunk size.** A few targets (e.g. 300 / 600 / 1,200 characters; transcripts as 1 / 2 / 4-minute windows), with
+   `voyage-4` and no summaries. A chunk is a hit when it contains a relevant unit. Bigger chunks win recall@k by
+   returning more text, so sizes are compared on **recall at a fixed reading budget** (e.g. 3k / 6k / 12k
+   characters). The winner is frozen.
+2. **Chunk-level test set and baseline.** On the frozen chunks: queries (as in step 0, a few hundred), relevance
+   judged per chunk over a pool, and today's substring search run over the same chunks as the baseline. From here
+   every variant reports **recall@5, @10, @20 and @30** (plus latency and cost), so the tool can say how many results
+   a caller should ask for.
+3. **Context summary prompt.** None; a metadata header only (channel, time, title, tags); Anthropic's prompt; a
+   prompt of ours for market posts (names companies, the period, what happened); and `voyage-context-4`, which embeds
+   a chunk with its document's context and needs no summary. Haiku 5.5 for summaries, with the document cached across
+   its chunks. Also decides whether one-chunk posts need a summary at all.
+4. **Embedding model.** Multilingual (Korean and English, market jargon), callable from an Edge Function, ≤ 2,000
+   dimensions (pgvector HNSW limit, for later). `voyage-4` against other Voyage sizes and OpenAI, Cohere and Gemini,
+   on the test set, not public benchmarks. Supabase's built-in `gte-small` is English-only.
+5. **Filters.** On the filtered queries: recall with filters vs without, which filters earn a place in the tool
+   (the minimal set), and whether a lexical side still adds anything next to them.
+
+New chunks a variant brings up are judged and added, and every variant is re-scored on the final labels before a
+choice. Changing the chunk size later means judging step 2 again.
+
+### Build (after the experiments)
+
+1. **Corpus table and rendering:** documents → Markdown → chunks → summaries → embeddings, filled at ingest after the
+   gate, plus a one-off backfill. Exact scan at today's volume (~10k chunks); an ANN index when volume asks for it.
+2. **`corpus_search`:** a SQL function (filters, then dense and, if kept, lexical, merged by RRF, at most N chunks
+   per document) and the MCP tool: `query`, `sources`, `scope` (mine / all), channels or accounts, `stock` /
+   `us_stock`, `since` / `until`, `limit`. Results are chunks with their document's link and time; the tool's
+   description gives the recall@k numbers.
+3. **Retire:** per-source search parameters and tools, then events (tables, gate field, tools), once
+   `corpus_search` beats substring search on step 2's test set.
 
 ## Phase 5: Thesis tracking (design, 2026-11-20; revised 2026-12-01 to build on Phase 4; not started)
 
@@ -166,8 +209,9 @@ a query over tags already there, with no new search logic.
 
 **With Phase 4: a saved query per thesis.** A thesis can also carry its own saved search, run against new posts at
 each review. It acts as a private, user-defined event: no re-gating, no shared tag, and it reaches older posts
-without re-tagging them. To decide when building 5.1: whether `add_event` (shared, guarded, re-gates) is still
-needed next to it, or becomes optional.
+without re-tagging them. ~~To decide when building 5.1: whether `add_event` is still needed next to it.~~ Decided
+2026-12-04: events are deprecated with Phase 4, so a thesis links to KR codes, US tickers and its saved query only;
+the "events are the glue" part above is superseded.
 
 ### 1. Store theses and reviews (schema)
 
