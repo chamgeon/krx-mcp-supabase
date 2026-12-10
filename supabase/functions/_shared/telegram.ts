@@ -236,7 +236,8 @@ export type SyncResult = {
 }
 
 /**
- * Stores posts from one page. Posts are stored untagged: the gate (telegram-ingest, ./gate.ts) labels and tags them
+ * Stores posts from one page (backfillChannel; syncChannel saves through telegram_save_poll, which does the same in
+ * SQL). Posts are stored untagged: the gate (telegram-ingest, ./gate.ts) labels and tags them
  * afterwards, and the upserts never touch its columns, so a page fetched again keeps its tags. `seen` posts only get
  * views/text refreshed; a post that parses empty now (format change, or a caption-less edit) keeps its stored text.
  * A changed text is gated again (a trigger resets gated_at).
@@ -266,15 +267,25 @@ const oldestOf = (posts: TgPost[]) => posts.reduce((a, p) => (p.msg_id < a.msg_i
  * A first sync (no posts yet) with `sinceTs` that stops at `maxPages` before reaching it records a pending backfill
  * (backfill_* columns), for backfillChannel to continue from the oldest post fetched. `firstPage`: the newest page,
  * when the caller already fetched it (add_telegram_channel's public-preview check), so it isn't fetched twice.
+ * `known`: the channel's stored last_msg_id, when the caller already read it (telegram-ingest's channel list), so it
+ * isn't read again.
+ *
+ * A successful poll is one database request: the posts of every page fetched and the channel's state are saved
+ * together by telegram_save_poll (migration 20261210000000; each request is a ~2.6 KB API log entry, log 2026-12-10).
+ * A poll that fails part way saves nothing; last_msg_id stays, so the next poll fetches the same pages again.
  */
 export async function syncChannel(
   supabase: SupabaseClient,
   channel: string,
-  opts: { sinceTs?: string; maxPages?: number; firstPage?: TgPage } = {},
+  opts: { sinceTs?: string; maxPages?: number; firstPage?: TgPage; known?: number | null } = {},
 ): Promise<SyncResult> {
   const maxPages = opts.maxPages ?? 5
-  const { data: ch } = await supabase.from('telegram_channels').select('last_msg_id').eq('username', channel).single()
-  const known = ch?.last_msg_id ?? 0
+  let known: number
+  if (opts.known !== undefined) known = opts.known ?? 0
+  else {
+    const { data: ch } = await supabase.from('telegram_channels').select('last_msg_id').eq('username', channel).single()
+    known = ch?.last_msg_id ?? 0
+  }
   let pages = 0
   let newest = known
   let newPosts = 0
@@ -282,6 +293,7 @@ export async function syncChannel(
   let title: string | null = null
   let oldest: TgPost | null = null
   let complete = false // stopped because it reached known posts, sinceTs or the channel's first post (not maxPages)
+  const posts: TgPost[] = [] // every page's posts, saved at the end
   try {
     while (pages < maxPages) {
       let page: TgPage | null
@@ -298,9 +310,8 @@ export async function syncChannel(
         throw new Error('no posts parsed on the newest page, but the channel had posts before (page format changed?)')
       }
       if (page.posts.length === 0) { complete = true; break }
-      const fresh = page.posts.filter((p) => p.msg_id > known)
-      await storePosts(supabase, channel, fresh, page.posts.filter((p) => p.msg_id <= known))
-      newPosts += fresh.length
+      posts.push(...page.posts)
+      newPosts += page.posts.filter((p) => p.msg_id > known).length
       newest = Math.max(newest, ...page.posts.map((p) => p.msg_id))
       oldest = oldestOf(page.posts)
       const reachedKnown = known > 0 && oldest.msg_id <= known
@@ -309,22 +320,15 @@ export async function syncChannel(
       before = oldest.msg_id
     }
     const backfill = !known && !!opts.sinceTs && !complete && oldest != null
-    await supabase.from('telegram_channels').update({
-      ...(title ? { title } : {}),
-      last_msg_id: newest || null,
-      last_polled_at: new Date().toISOString(),
-      last_error: null,
-      poll_errors: 0,
-      ...(backfill
-        ? {
-          backfill_before: oldest!.msg_id,
-          backfill_oldest_ts: oldest!.ts,
-          backfill_since: opts.sinceTs,
-          backfill_pages: pages,
-          backfill_at: new Date().toISOString(),
-        }
-        : {}),
-    }).eq('username', channel)
+    const { error } = await supabase.rpc('telegram_save_poll', {
+      p_channel: channel,
+      p_posts: posts,
+      p_known: known,
+      p_last_msg_id: newest || null,
+      p_title: title,
+      p_backfill: backfill ? { before: oldest!.msg_id, oldest_ts: oldest!.ts, since: opts.sinceTs, pages } : null,
+    })
+    if (error) throw new Error(`save posts: ${error.message}`)
     return { channel, ok: true, new_posts: newPosts, pages, ...(backfill ? { backfill_pending: true } : {}) }
   } catch (e) {
     const msg = readableError((e as Error).message) // an HTML error page from a gateway becomes its title

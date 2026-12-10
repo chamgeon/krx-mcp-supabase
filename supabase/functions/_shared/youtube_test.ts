@@ -3,7 +3,7 @@
 
 import { assert, assertEquals, assertRejects } from 'jsr:@std/assert@1.0.19'
 import {
-  alertingFailures, BACKFILL_VIDEOS, clock, fetchFeed, FEED_ATTEMPTS, entriesToStore, type FeedEntry, GIVE_UP_AFTER_MS, guessLanguage, outcomeOf, parseFeed, resolveChannel, RETRY_MINUTES, videoIdOf,
+  alertingFailures, clock, fetchFeed, FEED_ATTEMPTS, type FeedEntry, GIVE_UP_AFTER_MS, guessLanguage, outcomeOf, parseFeed, resolveChannel, RETRY_MINUTES, videoIdOf,
   type Segment, transcriptMatches, transcriptPart,
 } from './youtube.ts'
 import { NetworkError } from './net.ts'
@@ -65,14 +65,6 @@ Deno.test({
   },
 })
 
-const entry = (id: string, day: number, short = false): FeedEntry => ({
-  video_id: id.padEnd(11, 'x'),
-  title: id,
-  description: '',
-  published_at: new Date(Date.UTC(2026, 10, day)).toISOString(),
-  short,
-})
-
 // A fetch that answers from a list in turn (a status, or 'down' for a network error) and counts its calls
 function scripted(answers: (number | 'down')[]) {
   const calls = { n: 0 }
@@ -114,17 +106,6 @@ Deno.test('guessLanguage: Hangul titles ko, kana ja, others en; an empty feed st
 Deno.test('alertingFailures: only channels that are now failing (FAILING_AFTER bad polls in a row) alert', () => {
   const r = (channel: string, ok: boolean, errors: number) => ({ channel, ok, new_videos: 0, errors })
   assertEquals(alertingFailures([r('a', true, 0), r('b', false, 1), r('c', false, FAILING_AFTER)]).map((x) => x.channel), ['c'])
-})
-
-Deno.test('entriesToStore: a first poll keeps the newest few (no Shorts); later polls only newer, unstored ones', () => {
-  const feed = [entry('a', 1), entry('b', 2), entry('s', 9, true), entry('c', 3), entry('d', 4), entry('e', 5), entry('f', 6), entry('g', 7)]
-  const first = entriesToStore(feed, new Set(), null)
-  assertEquals(first.length, BACKFILL_VIDEOS)
-  assertEquals(first.map((e) => e.title), ['g', 'f', 'e', 'd', 'c'])
-  // later: the oldest stored is c (day 3), so a and b are never filled in; g is stored, h is new
-  const stored = new Set(first.map((e) => e.video_id))
-  const later = entriesToStore([...feed, entry('h', 8)], stored, entry('c', 3).published_at)
-  assertEquals(later.map((e) => e.title), ['h'])
 })
 
 const NOW = Date.UTC(2026, 10, 20, 6)

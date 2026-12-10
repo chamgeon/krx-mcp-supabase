@@ -94,20 +94,18 @@ export async function fetchFeed(channelId: string, fetcher: typeof fetch = fetch
   return parseFeed(xml)
 }
 
-/** Which feed entries to store: never Shorts; on a first poll only the newest few, later only those newer than the oldest stored. */
-export function entriesToStore(entries: FeedEntry[], stored: Set<string>, oldestStored: string | null): FeedEntry[] {
-  const videos = entries.filter((e) => !e.short).sort((a, b) => b.published_at.localeCompare(a.published_at))
-  if (oldestStored === null) return videos.slice(0, BACKFILL_VIDEOS)
-  return videos.filter((e) => !stored.has(e.video_id) && e.published_at >= oldestStored)
-}
-
 // `errors`: the channel's failed polls in a row after this one (0 when it went well)
 export type PollResult = { channel: string; ok: boolean; new_videos: number; errors: number; error?: string }
 
 /** The failures worth an alert: channels that are now failing, not a first or second hiccup. */
 export const alertingFailures = (results: PollResult[]) => results.filter((r) => !r.ok && r.errors >= FAILING_AFTER)
 
-/** Polls one channel's feed: stores its new videos (transcripts pending) and updates the channel's poll state. */
+/**
+ * Polls one channel's feed: stores its new videos (transcripts pending) and updates the channel's poll state. Shorts
+ * are never stored; a first poll stores only the newest BACKFILL_VIDEOS, later polls every video at least as new as
+ * the oldest stored. A successful poll is one database request: youtube_save_poll (migration 20261210000001) picks
+ * the videos and saves them with the channel's state (each request is a ~2.6 KB API log entry, log 2026-12-10).
+ */
 export async function pollChannel(
   supabase: SupabaseClient,
   channelId: string,
@@ -116,29 +114,14 @@ export async function pollChannel(
 ): Promise<PollResult> {
   try {
     const feed = await fetchFeed(channelId, fetcher, retryMs)
-    const ids = feed.entries.map((e) => e.video_id)
-    const [{ data: have, error: e1 }, { data: oldest, error: e2 }] = await Promise.all([
-      supabase.from('youtube_videos').select('video_id').in('video_id', ids.length ? ids : ['-']),
-      supabase.from('youtube_videos').select('published_at').eq('channel_id', channelId).order('published_at').limit(1),
-    ])
-    if (e1 || e2) throw new Error((e1 ?? e2)!.message)
-    const fresh = entriesToStore(feed.entries, new Set((have ?? []).map((r) => r.video_id)), oldest?.[0]?.published_at
-      ? new Date(oldest[0].published_at).toISOString()
-      : null)
-    if (fresh.length) {
-      const { error } = await supabase.from('youtube_videos').upsert(
-        fresh.map(({ short: _s, ...e }) => ({ ...e, channel_id: channelId })),
-        { onConflict: 'video_id', ignoreDuplicates: true },
-      )
-      if (error) throw new Error(`save videos: ${error.message}`)
-    }
-    await supabase.from('youtube_channels').update({
-      ...(feed.title ? { title: feed.title } : {}),
-      last_polled_at: new Date().toISOString(),
-      last_error: null,
-      poll_errors: 0,
-    }).eq('channel_id', channelId)
-    return { channel: channelId, ok: true, new_videos: fresh.length, errors: 0 }
+    const { data: stored, error } = await supabase.rpc('youtube_save_poll', {
+      p_channel: channelId,
+      p_entries: feed.entries.filter((e) => !e.short).map(({ short: _s, ...e }) => e),
+      p_title: feed.title,
+      p_first: BACKFILL_VIDEOS,
+    })
+    if (error) throw new Error(`save videos: ${error.message}`)
+    return { channel: channelId, ok: true, new_videos: (stored as number | null) ?? 0, errors: 0 }
   } catch (e) {
     const msg = readableError((e as Error).message)
     const { data: cur } = await supabase.from('youtube_channels').select('poll_errors').eq('channel_id', channelId).single()
@@ -212,7 +195,8 @@ export type TranscriptSummary = { fetched: number; waiting: number; none: number
 /**
  * Fetches transcripts for the videos that are due (newest first, TRANSCRIPTS_PER_RUN at most), one actor call per
  * language. A call that fails as a whole (key, Apify down) leaves its videos as they were, for the next run, and is
- * reported as `error` (the run fails and alerts); one video's failure is only that video's.
+ * reported as `error` (the run fails and alerts); one video's failure is only that video's. Each actor call's outcomes
+ * are saved in one request (youtube_save_transcripts), and `left` is counted only when it can't be known already.
  */
 export async function transcriptBatch(supabase: SupabaseClient, source: TranscriptSource, limit = TRANSCRIPTS_PER_RUN): Promise<TranscriptSummary> {
   const now = new Date()
@@ -241,30 +225,26 @@ export async function transcriptBatch(supabase: SupabaseClient, source: Transcri
       continue
     }
     const byId = new Map(records.map((r) => [r.video_id, r]))
-    for (const v of videos) {
+    const rows = videos.map((v) => {
       const o = outcomeOf(v, byId.get(v.video_id), now.getTime())
-      const row = o.status === 'ok'
-        ? {
-          transcript: o.transcript,
-          segments: o.segments,
-          transcript_lang: o.lang,
-          transcript_auto: o.auto,
-          ...(o.duration != null ? { duration_seconds: o.duration } : {}),
-          transcript_status: 'ok',
-          transcribed_at: now.toISOString(),
-          last_error: null,
-        }
-        : { transcript_status: o.status, last_error: o.error.slice(0, 500), ...(o.next_attempt_at ? { next_attempt_at: o.next_attempt_at } : {}) }
-      const { error: uErr } = await supabase.from('youtube_videos').update({ ...row, attempts: v.attempts + 1 }).eq('video_id', v.video_id)
-      if (uErr) throw new Error(`save transcript ${v.video_id}: ${uErr.message}`)
       if (o.status === 'ok') sum.fetched++
       else if (o.status === 'pending') sum.waiting++
       else sum[o.status]++
-    }
+      return o.status === 'ok'
+        ? { video_id: v.video_id, status: 'ok', attempts: v.attempts + 1, transcript: o.transcript, segments: o.segments, lang: o.lang, auto: o.auto, duration: o.duration }
+        : { video_id: v.video_id, status: o.status, attempts: v.attempts + 1, error: o.error, next_attempt_at: o.next_attempt_at ?? null }
+    })
+    const { error: uErr } = await supabase.rpc('youtube_save_transcripts', { p_rows: rows })
+    if (uErr) throw new Error(`save transcripts (${language}): ${uErr.message}`)
   }
-  const { count } = await supabase.from('youtube_videos').select('video_id', { count: 'exact', head: true })
-    .eq('transcript_status', 'pending').lte('next_attempt_at', new Date().toISOString())
-  sum.left = count ?? 0
+  // Videos still due: when this run took every due video (fewer than `limit`), it's those whose actor call failed
+  // (the others are done or wait 15+ minutes); the count is asked only when more may be waiting
+  if (due.length < limit) sum.left = due.length - sum.fetched - sum.waiting - sum.none - sum.failed
+  else {
+    const { count } = await supabase.from('youtube_videos').select('video_id', { count: 'exact', head: true })
+      .eq('transcript_status', 'pending').lte('next_attempt_at', new Date().toISOString())
+    sum.left = count ?? 0
+  }
   if (errors.length) sum.error = `transcripts: ${errors.join('; ')}`
   return sum
 }

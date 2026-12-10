@@ -11,3 +11,7 @@ bench-results/
 
 # Local experiments (third-party posts and model output): scripts/tg_gate.ts
 experiments/
+
+# personal practice
+practice/
+docs/practice.md

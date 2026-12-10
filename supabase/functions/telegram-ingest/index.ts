@@ -81,17 +81,19 @@ const ingest = monitored('telegram-ingest', supabase, async (req) => {
   }
 
   const only = params.get('channel')?.toLowerCase()
-  let q = supabase.from('telegram_channels').select('username, poll_errors, last_polled_at').eq('active', true)
+  let q = supabase.from('telegram_channels').select('username, poll_errors, last_polled_at, last_msg_id').eq('active', true)
   if (only) q = q.eq('username', only)
   const { data: channels, error } = await q.order('last_polled_at', { ascending: true, nullsFirst: true })
   if (error) return Response.json({ error: error.message }, { status: 500 })
 
   const now = Date.now()
   const due = (channels ?? []).filter((c) => only || isDue(c, now)) // a failing channel: hourly (_shared/ops.ts)
+  // syncChannel needs each channel's newest stored post; read here with the list, not once per channel
+  const lastMsgIds = new Map(due.map((c) => [c.username, c.last_msg_id as number | null]))
 
   const { results, not_polled, stopped } = await pollChannels(
     due.map((c) => c.username),
-    (channel) => syncChannel(supabase, channel),
+    (channel) => syncChannel(supabase, channel, { known: lastMsgIds.get(channel) ?? null }),
     { deadline: runStart + POLL_DEADLINE_MS, pauseMs: CHANNEL_PAUSE_MS, concurrency: POLL_CONCURRENCY },
   )
 

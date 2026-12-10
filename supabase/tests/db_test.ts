@@ -349,6 +349,76 @@ Deno.test({
   },
 })
 
+// ---- telegram: one database request per poll (telegram_save_poll, migration 20261210000000) ------------------------
+// Each supabase-js request is one ~2.6 KB API log entry (log 2026-12-10), so a poll saves everything in one call.
+
+Deno.test({
+  name: 'telegram: a poll with `known` given is one database request; new post stored, old ones refreshed',
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const realFetch = globalThis.fetch
+    const dbRequests: string[] = []
+    globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input)
+      if (url.startsWith('https://t.me/')) {
+        return Promise.resolve(new Response(page(post(1, 'tgme_widget_message_text') + post(2, 'tgme_widget_message_text') + post(3, 'tgme_widget_message_text')), { status: 200 }))
+      }
+      dbRequests.push(`${init?.method ?? 'GET'} ${new globalThis.URL(url).pathname}`)
+      return realFetch(input, init)
+    }) as typeof fetch
+    try {
+      const r = await syncChannel(db, 'testchannel_a', { maxPages: 1, known: 2 })
+      globalThis.fetch = realFetch
+      assertEquals([r.ok, r.new_posts, r.pages], [true, 1, 1], r.error)
+      assertEquals(dbRequests, ['POST /rest/v1/rpc/telegram_save_poll'])
+      const s = await channelState()
+      assertEquals(s.msgs?.map((m) => [m.msg_id, m.text, m.views]), [[1, 'changed format 1', 10], [2, 'changed format 2', 10], [3, 'changed format 3', 10]])
+      const { data: ch } = await db.from('telegram_channels').select('last_msg_id, last_error, poll_errors, title').eq('username', 'testchannel_a').single()
+      assertEquals(ch, { last_msg_id: 3, last_error: null, poll_errors: 0, title: 'Test Channel A' })
+    } finally {
+      globalThis.fetch = realFetch
+      await db.from('telegram_messages').delete().eq('username', 'testchannel_a').eq('msg_id', 3)
+      await restoreChannel()
+    }
+  },
+})
+
+Deno.test({
+  name: 'telegram_save_poll: empty text kept only for known posts; a changed text is gated again; duplicates ok',
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const p = (msg_id: number, text: string, views = 5) =>
+      ({ msg_id, ts: `2026-11-13T0${msg_id}:00:00Z`, text, views, forwarded_from: null, has_media: false, links: [], edited: false })
+    try {
+      await db.from('telegram_messages').update({ gated_at: new Date().toISOString() }).eq('username', 'testchannel_a')
+      // post 3 exists already but is above `known` (last_msg_id lagged): written as it is, empty text included
+      await db.from('telegram_messages').insert({ username: 'testchannel_a', msg_id: 3, ts: '2026-11-13T03:00:00Z', text: 'old 3' })
+      const { error } = await db.rpc('telegram_save_poll', {
+        p_channel: 'testchannel_a',
+        p_posts: [p(1, 'edited text'), p(2, ''), p(2, ''), p(3, ''), p(4, 'new 4')],
+        p_known: 2,
+        p_last_msg_id: 4,
+      })
+      assertEquals(error, null)
+      const { data } = await db.from('telegram_messages').select('msg_id, text, views, gated_at').eq('username', 'testchannel_a').order('msg_id')
+      assertEquals(data?.map((m) => [m.msg_id, m.text, m.views, m.gated_at === null]), [
+        [1, 'edited text', 5, true], // changed text: gated again
+        [2, '급증바이오 거래대금 급증', 5, false], // parsed empty: text and gate kept, views refreshed
+        [3, '', 5, true],
+        [4, 'new 4', 5, true],
+      ])
+      const { data: ch } = await db.from('telegram_channels').select('last_msg_id, title, backfill_before').eq('username', 'testchannel_a').single()
+      assertEquals(ch, { last_msg_id: 4, title: 'Test Channel A', backfill_before: null })
+    } finally {
+      await db.from('telegram_messages').delete().eq('username', 'testchannel_a').in('msg_id', [3, 4])
+      await db.from('telegram_messages').update({ gated_at: null }).eq('username', 'testchannel_a')
+      await restoreChannel()
+    }
+  },
+})
+
 // ---- telegram background backfill (syncChannel + backfillChannel) --------------------------------------------------
 // A fake channel with posts 1–200, one an hour, newest at 2026-11-13T00:00Z; t.me pages are 20 posts, ?before=<id>
 // gives the 20 before it. Every post mentions 900001, so tagging is visible.
@@ -937,6 +1007,21 @@ async function withYtChannel(fn: () => Promise<void>) {
     await db.from('youtube_channels').delete().eq('channel_id', YT_CHANNEL) // videos go with it (cascade)
   }
 }
+// The database requests fn makes (each one is an API log entry in production), as "METHOD /path"
+async function dbRequestsOf<T>(fn: () => Promise<T>): Promise<[T, string[]]> {
+  const realFetch = globalThis.fetch
+  const seen: string[] = []
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input)
+    if (url.startsWith(URL)) seen.push(`${init?.method ?? 'GET'} ${new globalThis.URL(url).pathname}`)
+    return realFetch(input, init)
+  }) as typeof fetch
+  try {
+    return [await fn(), seen]
+  } finally {
+    globalThis.fetch = realFetch
+  }
+}
 const ytVideos = async () =>
   (await db.from('youtube_videos').select('*').eq('channel_id', YT_CHANNEL).order('published_at', { ascending: false })).data ?? []
 
@@ -952,8 +1037,9 @@ Deno.test('pollChannel: the first poll stores the newest 5 (no Shorts), later po
     assertEquals([ch!.title, ch!.poll_errors, !!ch!.last_polled_at], ['테스트 채널', 0, true])
 
     // a new upload: only it is stored (1 and 2, older than anything stored, are never filled in)
-    const r2 = await pollChannel(db, YT_CHANNEL, ytFeed([ytEntry(ytId(8), hoursAgo(1)), ...seven]))
+    const [r2, requests] = await dbRequestsOf(() => pollChannel(db, YT_CHANNEL, ytFeed([ytEntry(ytId(8), hoursAgo(1)), ...seven])))
     assertEquals(r2.new_videos, 1)
+    assertEquals(requests, ['POST /rest/v1/rpc/youtube_save_poll']) // one request per poll
     v = await ytVideos()
     assertEquals(v.length, 6)
 
@@ -997,17 +1083,39 @@ Deno.test('transcriptBatch: transcripts saved; missing ones retried or given up 
       [ytId(3)]: { success: false, video_id: ytId(3), code: 'NO_TRANSCRIPT', error: 'no captions' },
       [ytId(4)]: { success: false, video_id: ytId(4), code: 'VALIDATION_FAILED', error: 'bad id' },
     }
-    const sum = await transcriptBatch(db, (ids, lang) => {
-      asked.push([lang, ...ids])
-      return Promise.resolve(ids.map((id) => records[id]))
-    })
+    const [sum, requests] = await dbRequestsOf(() =>
+      transcriptBatch(db, (ids, lang) => {
+        asked.push([lang, ...ids])
+        return Promise.resolve(ids.map((id) => records[id]))
+      })
+    )
     assertEquals(asked, [['ko', ytId(1), ytId(2), ytId(4), ytId(3)]]) // newest first, not-due one left out
+    // the due videos, then all four outcomes in one request; no count (every due video was taken)
+    assertEquals(requests, ['GET /rest/v1/youtube_videos', 'POST /rest/v1/rpc/youtube_save_transcripts'])
     assertEquals([sum.fetched, sum.waiting, sum.none, sum.failed, sum.left, sum.error], [1, 1, 1, 1, 0, undefined])
     const by = Object.fromEntries((await ytVideos()).map((v) => [v.video_id, v]))
     assertEquals([by[ytId(1)].transcript_status, by[ytId(1)].transcript, by[ytId(1)].transcript_auto, by[ytId(1)].duration_seconds], ['ok', '오늘 시황 정리', true, 245])
     assertEquals([by[ytId(2)].transcript_status, by[ytId(2)].attempts, by[ytId(2)].last_error], ['pending', 1, 'NO_TRANSCRIPT: no captions'])
     assert(Date.parse(by[ytId(2)].next_attempt_at) > Date.now() + 10 * 60_000, 'retried later, not right away')
     assertEquals([by[ytId(3)].transcript_status, by[ytId(4)].transcript_status, by[ytId(5)].attempts], ['none', 'failed', 0])
+  })
+})
+
+Deno.test('transcriptBatch: more due than the limit → the rest counted; a missing duration keeps the stored one', async () => {
+  await withYtChannel(async () => {
+    const rows = [1, 2, 3].map((n) => ({
+      video_id: ytId(n), channel_id: YT_CHANNEL, title: ytId(n), published_at: hoursAgo(n), next_attempt_at: hoursAgo(0.1), duration_seconds: 600,
+    }))
+    const { error } = await db.from('youtube_videos').insert(rows)
+    if (error) throw new Error(error.message)
+    const ok = (id: string): ActorRecord => ({ success: true, video_id: id, language: 'ko', transcript: [{ text: '내용', start: 0, duration: 1 }] })
+    const [sum, requests] = await dbRequestsOf(() => transcriptBatch(db, (ids) => Promise.resolve(ids.map(ok)), 2))
+    assertEquals([sum.fetched, sum.left], [2, 1])
+    assertEquals(requests.at(-1), 'HEAD /rest/v1/youtube_videos') // the count, only on this path
+    const by = Object.fromEntries((await ytVideos()).map((v) => [v.video_id, v]))
+    assertEquals([by[ytId(1)].transcript_status, by[ytId(1)].duration_seconds, by[ytId(1)].attempts, by[ytId(1)].last_error], ['ok', 600, 1, null])
+    assert(by[ytId(1)].transcribed_at, 'transcribed_at set')
+    assertEquals([by[ytId(3)].transcript_status, by[ytId(3)].attempts], ['pending', 0])
   })
 })
 

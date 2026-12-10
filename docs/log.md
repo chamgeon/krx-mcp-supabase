@@ -339,6 +339,23 @@ What was done and why. Oldest first; new entries go at the bottom.
 - Overnight prices, if wanted: KIS 주간거래 quotes (exchange codes BAQ / BAY / BAA, untested; one call a ticker, so
   the fixed ETFs and recent mentions only), or Nasdaq / S&P futures (NQ=F, ES=F on Yahoo, nearly 24 h).
 
+## 2026-12-10 — Telegram polls in one database request (log ingestion)
+- Log ingestion was at 0.92 of the free plan's 1 GB on 12-10 (~0.1 GB a day). 96% is the API gateway log: one
+  ~2.6 KB entry per supabase-js request, whatever its size (40k a day). Deleting logs doesn't help: ingestion is counted
+  when written. Billing and enforcement start after the grace period, early 2027.
+- telegram-ingest made ~18k of those a day: per channel per run, a `last_msg_id` read, 1–3 post upserts (posts already
+  stored are refreshed every poll) and a state update. Now `syncChannel` saves every page's posts and the channel's state
+  in one `telegram_save_poll` call (migration 20261210000000), and telegram-ingest passes `last_msg_id` from its channel
+  list. Expected ~5k a day instead (−13k, about a third of all log volume).
+- Same writes as before; one difference: a multi-page poll that fails part way saves nothing (before: the pages before
+  the failure). last_msg_id doesn't move either way, so the next poll fetches them again.
+- youtube-ingest likewise (~7k a day; migration 20261210000001): a channel poll is one `youtube_save_poll` call (it
+  picks the videos to store in SQL: the newest 5 on a first poll, else those at least as new as the oldest stored;
+  `entriesToStore` is gone), a batch of transcripts one `youtube_save_transcripts` call per language, and the closing
+  count of videos left runs only when the batch was full. ~2k a day expected (a run: 1 + channels + 1).
+- Next if needed: `us_symbols` lookups (market-ingest-us, ~3k a day, 200 tickers a request) and `ingest_runs` (3 per
+  run, ~4.9k). Log query (61 of 100 GB) comes from reading logs: `cold-report` with long windows, the dashboard.
+
 ## Open
 - Cold calls: a cold Mumbai worker costs ~+540 ms, of which the boot is ~110 ms. After a few days of calls with ids,
   `deno task cold-report --hours 96`, then time the token check (it fetches the auth keys on a worker's first
