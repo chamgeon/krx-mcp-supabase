@@ -19,7 +19,7 @@
 import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { isTokenRejected, kisGet, withKisToken } from '../_shared/kis.ts'
-import { allRows, monitored, refuse } from '../_shared/ops.ts'
+import { monitored, refuse } from '../_shared/ops.ts'
 import { fetchRetry } from '../_shared/net.ts'
 import { BOK_BASE, BONDS, chartDate, FX, inIndexHours, INDICES, type Kind, parseChart, parseEcosBaseRate, parseIndex, type Quote } from './parse.ts'
 import YahooFinance from 'jsr:@gadicc/yahoo-finance2@4.0.5'
@@ -170,28 +170,17 @@ async function kisSet(set: string, token: string) {
 
 // ---- ?set=us (Yahoo Finance) -------------------------------------------------------------------------------------
 
-/** US tickers in Telegram / X posts of the last MENTION_DAYS days, kept only if listed in us_symbols. */
+/**
+ * US tickers in Telegram / X posts of the last MENTION_DAYS days (`mentioned`), and those of them listed in us_symbols
+ * (`listed`). One request: us_mentioned_tickers (migration 20261210000002) does it in SQL; it took ~17 (paged post
+ * reads, then us_symbols 200 tickers at a time), each a ~2.6 KB API log entry (log 2026-12-10).
+ */
 async function mentionedTickers(): Promise<{ mentioned: Set<string>; listed: Set<string> }> {
   const since = new Date(Date.now() - MENTION_DAYS * 86400_000).toISOString()
-  // Paged (1,174 Telegram rows on 11-28) in a unique order: `ts` alone has ties, and a tie across a page boundary can be
-  // read twice or skipped between the two requests (a skipped post could drop a ticker, and the cleanup its quote)
-  const key = { telegram_messages: ['username', 'msg_id'], x_posts: ['id'] }
-  const tagged = async (table: 'telegram_messages' | 'x_posts') =>
-    allRows<{ us_tickers: string[] }>((a, b) =>
-      key[table].reduce(
-        (q, column) => q.order(column),
-        supabase.from(table).select('us_tickers').gte('ts', since).neq('us_tickers', '{}').order('ts'),
-      ).range(a, b))
-  const [tg, x] = await Promise.all([tagged('telegram_messages'), tagged('x_posts')])
-  const mentioned = new Set([...tg, ...x].flatMap((r) => r.us_tickers ?? []))
-  const listed = new Set<string>()
-  const list = [...mentioned]
-  for (let i = 0; i < list.length; i += 200) {
-    const { data, error } = await supabase.from('us_symbols').select('ticker').in('ticker', list.slice(i, i + 200))
-    if (error) throw new Error(`us_symbols: ${error.message}`)
-    for (const r of data ?? []) listed.add(r.ticker)
-  }
-  return { mentioned, listed }
+  const { data, error } = await supabase.rpc('us_mentioned_tickers', { p_since: since })
+  if (error) throw new Error(`us_mentioned_tickers: ${error.message}`)
+  const r = data as { mentioned: string[]; listed: string[] }
+  return { mentioned: new Set(r.mentioned), listed: new Set(r.listed) }
 }
 
 async function usSet() {

@@ -353,8 +353,14 @@ What was done and why. Oldest first; new entries go at the bottom.
   picks the videos to store in SQL: the newest 5 on a first poll, else those at least as new as the oldest stored;
   `entriesToStore` is gone), a batch of transcripts one `youtube_save_transcripts` call per language, and the closing
   count of videos left runs only when the batch was full. ~2k a day expected (a run: 1 + channels + 1).
-- Next if needed: `us_symbols` lookups (market-ingest-us, ~3k a day, 200 tickers a request) and `ingest_runs` (3 per
-  run, ~4.9k). Log query (61 of 100 GB) comes from reading logs: `cold-report` with long windows, the dashboard.
+- market-ingest-us's mentioned tickers (~970, not the ~3,000 assumed): `us_mentioned_tickers` (20261210000002), one
+  request a run instead of ~8 (paged post reads, then us_symbols 200 at a time), −1.4k a day. It and `gate_lists`
+  return one JSON value, since the API cuts row answers at 1,000.
+- Most `us_symbols` traffic was the gates (Telegram, X) loading their name lists: 2,770 stocks and 7,409 symbols in
+  pages, 12 requests a load, ~170 loads a day (the 6-hour cache rarely outlives a worker). `gate_lists`
+  (20261210000003): one request, the same 0.7 MB. −1.9k a day.
+- Next if needed: `ingest_runs` (3 per run, ~4.9k a day), x-ingest's per-author updates (~0.9k), polling less often.
+  Log query (61 of 100 GB) comes from reading logs: `cold-report` with long windows, the dashboard.
 
 ## Open
 - Cold calls: a cold Mumbai worker costs ~+540 ms, of which the boot is ~110 ms. After a few days of calls with ids,

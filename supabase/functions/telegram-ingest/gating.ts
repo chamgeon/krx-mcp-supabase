@@ -18,7 +18,6 @@ import {
 } from '../_shared/gate.ts'
 import { getPostImages, type PostRef } from '../_shared/images.ts'
 import { CHUNK_POSTS_OVER, chunkPost } from '../_shared/chunk.ts'
-import { allRows } from '../_shared/ops.ts'
 
 export const GATE_BATCH = 40 // posts per run: ~10 s at 8 calls at a time; a backlog of 1,000 posts drains in ~2 hours
 export const GATE_MAX = 500 // posts in one gate-only run (?gate=N), within the deadline below
@@ -41,17 +40,14 @@ export type GateSummary = {
   error?: string // every call failed: something systematic (key, outage), so the run fails and alerts
 }
 
-// The KRX stock list (latest day) and the US symbol list, cached per function instance
+// The KRX stock list (latest day) and the US symbol list, cached per function instance. One request: gate_lists
+// (migration 20261210000003) returns both as one JSON value; paged, it took 12, each a ~2.6 KB API log entry.
 let lists: { stocks: Stock[]; symbols: UsSymbol[]; at: number } | null = null
 async function loadLists(supabase: SupabaseClient) {
   if (lists && Date.now() - lists.at < LISTS_TTL_MS) return lists
-  const { data: last, error } = await supabase.from('available_dates').select('bas_dd').order('bas_dd', { ascending: false }).limit(1)
-  if (error) throw new Error(error.message)
-  const day = last?.[0]?.bas_dd
-  const stocks = await allRows<Stock>((a, b) =>
-    supabase.from('prices').select('isu_cd, isu_nm').eq('bas_dd', day).order('isu_cd').range(a, b)
-  )
-  const symbols = await allRows<UsSymbol>((a, b) => supabase.from('us_symbols').select('ticker, name').order('ticker').range(a, b))
+  const { data, error } = await supabase.rpc('gate_lists')
+  if (error) throw new Error(`gate_lists: ${error.message}`)
+  const { stocks, symbols } = data as { stocks: Stock[]; symbols: UsSymbol[] }
   lists = { stocks, symbols, at: Date.now() }
   return lists
 }

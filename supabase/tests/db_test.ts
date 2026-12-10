@@ -1119,6 +1119,54 @@ Deno.test('transcriptBatch: more due than the limit → the rest counted; a miss
   })
 })
 
+// ---- the gate's name lists (gate_lists, migration 20261210000003) ----
+
+Deno.test('gate_lists: the latest day\'s stocks and every US symbol, as the paged reads gave them', async () => {
+  const { data, error } = await db.rpc('gate_lists')
+  assertEquals(error, null)
+  const { data: last } = await db.from('available_dates').select('bas_dd').order('bas_dd', { ascending: false }).limit(1)
+  const { data: stocks } = await db.from('prices').select('isu_cd, isu_nm').eq('bas_dd', last![0].bas_dd).order('isu_cd')
+  const { data: symbols } = await db.from('us_symbols').select('ticker, name').order('ticker')
+  assert(stocks!.length > 0 && symbols!.length > 0, 'seed has stocks and symbols')
+  assertEquals(data, { stocks, symbols })
+})
+
+// ---- market-ingest-us: mentioned US tickers (us_mentioned_tickers, migration 20261210000002) ----
+
+Deno.test('us_mentioned_tickers: Telegram and X tickers since a time, merged; listed ones marked; past 1,000 uncut', async () => {
+  // In 2100, so the seed's and other tests' posts are outside the window
+  const ACC = 'xtestustickers'
+  const many = Array.from({ length: 1500 }, (_, i) => `ZZ${String(i).padStart(4, '0')}`) // more than PostgREST's 1,000 rows
+  await db.from('x_accounts').delete().eq('username', ACC)
+  await db.from('telegram_messages').delete().eq('username', 'testchannel_b').gte('msg_id', 9001)
+  try {
+    let r = await db.from('x_accounts').insert({ username: ACC, active: false })
+    if (r.error) throw new Error(r.error.message)
+    r = await db.from('telegram_messages').insert([
+      { username: 'testchannel_b', msg_id: 9001, ts: '2100-01-02T00:00:00Z', text: 'a', us_tickers: ['NVDA', 'ZZZZ'] },
+      { username: 'testchannel_b', msg_id: 9002, ts: '2100-01-03T00:00:00Z', text: 'b', us_tickers: many },
+      { username: 'testchannel_b', msg_id: 9003, ts: '2099-12-01T00:00:00Z', text: 'too old', us_tickers: ['MS'] },
+    ])
+    if (r.error) throw new Error(r.error.message)
+    r = await db.from('x_posts').insert({ id: '9100', username: ACC, ts: '2100-01-02T00:00:00Z', url: 'https://x.com/x/status/9100', us_tickers: ['MSFT', 'NVDA'] })
+    if (r.error) throw new Error(r.error.message)
+
+    const { data, error } = await db.rpc('us_mentioned_tickers', { p_since: '2100-01-01T00:00:00Z' })
+    assertEquals(error, null)
+    const got = data as { mentioned: string[]; listed: string[] }
+    assertEquals(got.mentioned.length, 1503) // MSFT, NVDA, ZZZZ and the 1,500, each once; MS is too old
+    assertEquals(got.mentioned.filter((t) => !t.startsWith('ZZ')), ['MSFT', 'NVDA'])
+    assert(got.mentioned.includes('ZZZZ') && got.mentioned.includes('ZZ1499'))
+    assertEquals(got.listed, ['MSFT', 'NVDA']) // in the seed's us_symbols
+
+    const none = await db.rpc('us_mentioned_tickers', { p_since: '2200-01-01T00:00:00Z' })
+    assertEquals(none.data, { mentioned: [], listed: [] })
+  } finally {
+    await db.from('telegram_messages').delete().eq('username', 'testchannel_b').gte('msg_id', 9001)
+    await db.from('x_accounts').delete().eq('username', ACC) // its posts go with it
+  }
+})
+
 // ---- X: backfill and polling (fake actor) ----
 
 import { pollAccounts, POLL_PER_ACCOUNT, type XItem, type XRequest } from '../functions/_shared/x.ts'
