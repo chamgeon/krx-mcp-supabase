@@ -25,7 +25,9 @@ async function cli(args: string[]): Promise<unknown> {
   try {
     parsed = JSON.parse(text)
   } catch {
-    throw new Error(`supabase ${args.slice(0, 2).join(' ')}: ${new TextDecoder().decode(out.stderr).slice(0, 500) || text.slice(0, 500)}`)
+    // stderr alone can be just the CLI's banner (target, update notice): show the start of stdout too
+    const stderr = new TextDecoder().decode(out.stderr).trim().slice(0, 500)
+    throw new Error(`supabase ${args.slice(0, 2).join(' ')}: not JSON: ${text.trim().slice(0, 300) || '(no output)'}${stderr ? `\nstderr: ${stderr}` : ''}`)
   }
   const err = (parsed as { _tag?: string; error?: { message?: string } })
   if (err?._tag === 'Error') throw new Error(`supabase ${args.slice(0, 2).join(' ')}: ${err.error?.message}`)
@@ -75,8 +77,10 @@ type CallRow = {
 async function toolCalls(from: number, to: number): Promise<CallRow[]> {
   const sql = `select tool, ok, latency_ms, forward_ms, request_id, landed_request_id from public.tool_calls
     where ts >= '${iso(from)}' and ts < '${iso(to)}'`
-  const r = await cli(['db', 'query', '--remote', '--read-only', sql]) as { rows: CallRow[] }
-  return r.rows
+  // --output-format json: without it the CLI prints a text table in a terminal (JSON only when it detects an agent).
+  // The JSON is a plain array then; detected as an agent, it's { rows: [...] } (CLI v3.1).
+  const r = await cli(['db', 'query', '--remote', '--read-only', '--output-format', 'json', sql]) as CallRow[] | { rows: CallRow[] }
+  return Array.isArray(r) ? r : r.rows
 }
 
 // ---- numbers ----

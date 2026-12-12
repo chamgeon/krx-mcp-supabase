@@ -362,13 +362,36 @@ What was done and why. Oldest first; new entries go at the bottom.
 - Next if needed: `ingest_runs` (3 per run, ~4.9k a day), x-ingest's per-author updates (~0.9k), polling less often.
   Log query (61 of 100 GB) comes from reading logs: `cold-report` with long windows, the dashboard.
 
+## 2026-12-10 — Cold calls: the region hop costs more than cold starts
+- `cold-report --hours 24` (12-09 15:06 → 12-10 15:06 KST; the free plan keeps ~1 day of logs, so 96 h isn't
+  possible). 449 tool calls, all found in the gateway log; nearly all land in us-east-1 and are forwarded to Mumbai.
+  Raw output: `bench-results/20261210T060606Z-cold-report-24h.txt` (gitignored).
+- p50: handler ~290 ms; landing − Mumbai (the hop, every call) ~480 ms (p95 ~930); a cold Mumbai worker +~520 ms
+  (11% of calls); a cold landing worker +~400 ms (12%). Averaged per call: hop ~480, cold Mumbai ~60, cold landing ~50.
+- The ~430 ms of a cold Mumbai call outside the boot (110 ms) is before the handler: code load and the first token
+  check. The handler itself is only a little slower cold (355 vs 292), so the DB connection isn't the main cost.
+- `server/discover` / `subscriptions/listen`: 231 forwarded a day, 111 of them booted a Mumbai worker (~2/3 of
+  Mumbai boots). Not changed: they may be what warms Mumbai for the tool call after them.
+- **Decided:** the fix for cold-call latency is moving the database to us-east-1 (~480 ms off every call, one worker
+  per call instead of two); the keys-in-worker / parallel-connection fix (≤ ~60 ms a call) isn't worth it alone. Not
+  doing the move until latency becomes a problem: it is a new project and a data migration.
+- Forwarding still pays: tool calls make 1.7 sequential DB rounds on average (3 days: `get_telegram_feed` 2.0,
+  `get_x_feed` 3.0, most others 1), and a round trip from us-east-1 took ~650–800 ms (11-16) vs the ~480 ms hop.
+  Today's request collapsing was ingest-side only; the tools' queries are unchanged.
+
+## 2026-12-12 — A dead Telegram channel came back through `set_my_channels`
+- `thekobeissiletter` (set inactive 11-26) was active again from 12-11 06:09 UTC, after a user's `set_my_channels`
+  named it, and failed every telegram-ingest run since (75 failures in 30 days, most of the job's).
+- Cause: `ensureChannel` set an inactive channel `active = true` before fetching it; the fetch then failed, the call
+  returned an error, and nothing turned it off again. Now it fetches the preview first, as for a new channel, and
+  reactivates only if there is one. Set it inactive again in production.
+- Same fix for X (`ensureAccount`: one Apify call, as for a new account; reactivated only if it has posts) and
+  YouTube (`ensureChannel`: its feed). A failed check leaves the account/channel inactive and its posts kept.
+
 ## Open
-- Cold calls: a cold Mumbai worker costs ~+540 ms, of which the boot is ~110 ms. After a few days of calls with ids,
-  `deno task cold-report --hours 96`, then time the token check (it fetches the auth keys on a worker's first
-  request) and the first query cold vs warm; if they dominate, keep the keys in the worker and warm the connection
-  in parallel. Also answer forwarded `subscriptions/listen` / `server/discover` on the landing copy?
-- Cold calls, set aside: a keep-warm ping (workers are short-lived anyway: p50 2 requests each). Moving to
-  `us-east-1` removes the hop; weigh it by the report's "landing − Mumbai".
+- Cold calls: move the database to us-east-1 when latency becomes a problem (decided 12-10; new project + data
+  migration; the Seoul ingest jobs would then write across the Pacific). Set aside: keep-warm ping, keys-in-worker
+  (≤ ~60 ms a call), answering `server/discover` on the landing copy (may make tool calls colder; test first).
 - `screen_stocks`' cold SQL (1.3–1.9 s vs ~0.25 s warm): `explain (analyze, buffers)` after idle. Re-measure PERF-1 /
   PERF-6 with warm and after-idle calls apart.
 - Load benchmark (`bench:load`, not built): 1 → 50 concurrent calls, read-only tools, short runs.

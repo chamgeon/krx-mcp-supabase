@@ -21,6 +21,12 @@ if (TG_REGION && Deno.env.get('SB_REGION') !== TG_REGION) {
 
 const MAX_CHANNELS = 50 // cap on the deployment's collection, so adding channels can't turn it into a crawler
 
+/** Why a channel can't be added or reactivated: t.me/s/<name> has no preview */
+const noPreview = (name: string) =>
+  `t.me/${name} has no public web preview: it doesn't exist, is private, is a group (groups never have ` +
+  'one, even public ones; t.me/<name> shows "members" for a group, "subscribers" for a channel), or the owner ' +
+  'turned the preview off. Only public channels can be collected; a group\'s linked channel, if it has one, can.'
+
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined
 
 // Background backfills of newly added channels, one after another (one t.me request at a time, as in telegram-ingest),
@@ -188,8 +194,8 @@ export function registerTelegramTools(server: McpServer, supabase: SupabaseClien
   }
 
   // Makes sure a channel is collected: a new one is checked (public preview) and saved with its newest page, and the
-  // rest of ~30 days is backfilled in the background; an inactive one is reactivated. With refresh, an existing
-  // channel is also polled now.
+  // rest of ~30 days is backfilled in the background; an inactive one is checked the same way, then reactivated. With
+  // refresh, an existing channel is also polled now.
   async function ensureChannel(
     name: string,
     opts: { refresh: boolean },
@@ -205,21 +211,19 @@ export function registerTelegramTools(server: McpServer, supabase: SupabaseClien
         return { ok: false, error: `the collection limit (${MAX_CHANNELS} channels) is reached; ask the operator to raise it` }
       }
       const page = await step('tg_fetch_page', fetchPage(name))
-      if (!page) {
-        return {
-          ok: false,
-          error: `t.me/${name} has no public web preview: it doesn't exist, is private, is a group (groups never have ` +
-            'one, even public ones; t.me/<name> shows "members" for a group, "subscribers" for a channel), or the owner ' +
-            'turned the preview off. Only public channels can be collected; a group\'s linked channel, if it has one, can.',
-        }
-      }
+      if (!page) return { ok: false, error: noPreview(name) }
       const { error } = await step('channel_insert', supabase.from('telegram_channels').insert({ username: name, title: page.title, added_by: userId }))
       if (error) throw new Error(error.message)
       status = 'added'
       firstPage = page
     } else if (!existing[0].active) {
+      // Checked before reactivating, as a new channel is: a channel set inactive because its preview went away would
+      // otherwise go back on, fail every ingest run, and stay on although this call fails
+      const page = await step('tg_fetch_page', fetchPage(name))
+      if (!page) return { ok: false, error: noPreview(name) }
       await step('channel_reactivate', supabase.from('telegram_channels').update({ active: true, poll_errors: 0 }).eq('username', name))
       status = 'reactivated'
+      firstPage = page
     } else if (!opts.refresh) {
       return { ok: true, status }
     }

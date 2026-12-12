@@ -53,10 +53,10 @@ type VideoRow = {
 export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient, userId: string | null) {
   // A collected channel from an id, @handle, link or its exact title; else, for an id/@handle/link, the channel id
   // it names (not collected yet). Error message when it's none of these.
-  async function findChannel(input: string): Promise<{ id: string; collected: boolean } | { error: string }> {
+  async function findChannel(input: string): Promise<{ id: string; collected: boolean; active?: boolean } | { error: string }> {
     const s = input.trim()
-    const { data: byTitle } = await step('yt_channel_title', supabase.from('youtube_channels').select('channel_id').eq('title', s).limit(1))
-    if (byTitle?.length) return { id: byTitle[0].channel_id, collected: true }
+    const { data: byTitle } = await step('yt_channel_title', supabase.from('youtube_channels').select('channel_id, active').eq('title', s).limit(1))
+    if (byTitle?.length) return { id: byTitle[0].channel_id, collected: true, active: byTitle[0].active }
     let id: string | null
     try {
       id = await step('yt_resolve', resolveChannel(s))
@@ -64,20 +64,28 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
       return { error: `could not look up ${s}: ${(e as Error).message}` }
     }
     if (!id) return { error: `not a YouTube channel: ${s} (pass an @handle, a channel link, a video link, or a UC… channel id)` }
-    const { data } = await step('yt_channel', supabase.from('youtube_channels').select('channel_id').eq('channel_id', id))
-    return { id, collected: !!data?.length }
+    const { data } = await step('yt_channel', supabase.from('youtube_channels').select('channel_id, active').eq('channel_id', id))
+    return { id, collected: !!data?.length, active: data?.[0]?.active }
   }
 
   // Makes sure a channel is collected: a new one is checked (its feed), saved and polled now (its newest 5 videos;
   // transcripts follow within minutes, from youtube-ingest). Its transcript language is the one given, else guessed
   // from its titles; a language given for a collected channel replaces its own, and its waiting videos are retried now.
+  // An inactive one is checked (its feed) before it's reactivated, so a dead channel stays off.
   async function ensureChannel(input: string, language?: string): Promise<
     { ok: true; id: string; status: string; new_videos?: number } | { ok: false; error: string }
   > {
     const f = await findChannel(input)
     if ('error' in f) return { ok: false, error: f.error }
     if (f.collected) {
-      await step('yt_reactivate', supabase.from('youtube_channels').update({ active: true }).eq('channel_id', f.id).eq('active', false))
+      if (f.active === false) {
+        try {
+          await step('yt_feed', fetchFeed(f.id))
+        } catch (e) {
+          return { ok: false, error: `no public feed for ${f.id}: ${(e as Error).message}` }
+        }
+        await step('yt_reactivate', supabase.from('youtube_channels').update({ active: true }).eq('channel_id', f.id))
+      }
       if (language) {
         const { data: changed, error } = await step('yt_language', supabase.from('youtube_channels').update({ language })
           .eq('channel_id', f.id).neq('language', language).select('channel_id'))
@@ -89,7 +97,7 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
           return { ok: true, id: f.id, status: `already collected; transcript language changed to ${language}` }
         }
       }
-      return { ok: true, id: f.id, status: 'already collected' }
+      return { ok: true, id: f.id, status: f.active === false ? 'reactivated' : 'already collected' }
     }
     const { count } = await step('yt_channel_count', supabase.from('youtube_channels').select('*', { count: 'exact', head: true }).eq('active', true))
     if ((count ?? 0) >= MAX_YT_CHANNELS) {

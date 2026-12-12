@@ -153,17 +153,23 @@ export function registerXTools(server: McpServer, supabase: SupabaseClient, user
   }
 
   // Makes sure an account is collected: a new one is saved and its latest posts fetched now (a few seconds); one
-  // with no posts is refused (missing, protected, or reposts only) and not kept.
+  // with no posts is refused (missing, protected, or reposts only) and not kept. An inactive one is checked the same
+  // way (one Apify call, as for a new account) and reactivated only if it has posts, so a dead account stays off.
   async function ensureAccount(input: string): Promise<{ ok: true; name: string; status: string; posts?: number } | { ok: false; error: string }> {
     const name = accountName(input)
     if (!name) return { ok: false, error: `not an X handle: ${input}` }
     const { data: existing } = await step('x_account', supabase.from('x_accounts').select('username, active').eq('username', name))
-    if (existing?.length) {
-      if (!existing[0].active) await step('x_reactivate', supabase.from('x_accounts').update({ active: true, poll_errors: 0 }).eq('username', name))
-      return { ok: true, name, status: existing[0].active ? 'already collected' : 'reactivated' }
-    }
+    if (existing?.[0]?.active) return { ok: true, name, status: 'already collected' }
     const key = Deno.env.get('APIFY_API_KEY')
     if (!key) return { ok: false, error: 'X collection is not set up on this deployment (no APIFY_API_KEY)' }
+    if (existing?.length) {
+      const r = await step('x_backfill', backfillAccount(supabase, xquikPosts(key), name))
+      if (!r.ok || r.posts === 0) {
+        return { ok: false, error: r.ok ? `@${name} has no public posts (it may not exist, be protected, or only repost)` : `@${name}: ${r.error}` }
+      }
+      await step('x_reactivate', supabase.from('x_accounts').update({ active: true, poll_errors: 0 }).eq('username', name))
+      return { ok: true, name, status: 'reactivated', posts: r.posts }
+    }
     const { count } = await step('x_account_count', supabase.from('x_accounts').select('*', { count: 'exact', head: true }).eq('active', true))
     if ((count ?? 0) >= MAX_X_ACCOUNTS) {
       return { ok: false, error: `the collection limit (${MAX_X_ACCOUNTS} X accounts) is reached; ask the operator to raise it` }
