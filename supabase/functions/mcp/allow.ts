@@ -6,7 +6,7 @@ export function parseAllowed(value: string | undefined): Set<string> {
   return new Set((value ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean))
 }
 
-/** Whether a verified user is on the list, by Supabase user id or by email (either works; ids never change). */
+/** Whether a verified user is on the list, by Supabase user id or by email (either works; ids never change, emails may). */
 export function isAllowed(allowed: Set<string>, sub: string, email: unknown): boolean {
   return allowed.has(sub.toLowerCase()) || (typeof email === 'string' && allowed.has(email.toLowerCase()))
 }

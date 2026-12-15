@@ -259,12 +259,12 @@ Deno.test('writeDay: a first load that fails part-way is removed again; a day al
 
 import { syncChannel } from '../functions/_shared/telegram.ts'
 
-const post = (id: number, textClass: string, msgClass = 'tgme_widget_message') => `
+const post = (id: number, textClass: string, msgClass = 'tgme_widget_message', edited = false) => `
 <div class="${msgClass}" data-post="testchannel_a/${id}">
   <div class="tgme_widget_message_bubble">
     <div class="${textClass}">changed format ${id}</div>
     <span class="tgme_widget_message_views">10</span>
-    <a class="tgme_widget_message_date"><time datetime="2026-11-13T0${id}:00:00+00:00"></time></a>
+    <span class="tgme_widget_message_meta">${edited ? 'edited ' : ''}<a class="tgme_widget_message_date"><time datetime="2026-11-13T0${id}:00:00+00:00"></time></a></span>
   </div>
 </div>`
 const page = (body: string) => `<html><head><meta property="og:title" content="Test Channel A"></head><body>${body}</body></html>`
@@ -285,7 +285,7 @@ async function syncWithPage(html: string) {
 
 async function channelState() {
   const { data } = await db.from('telegram_channels').select('last_error, poll_errors').eq('username', 'testchannel_a').single()
-  const { data: msgs } = await db.from('telegram_messages').select('msg_id, text, views').eq('username', 'testchannel_a').order('msg_id')
+  const { data: msgs } = await db.from('telegram_messages').select('msg_id, text').eq('username', 'testchannel_a').order('msg_id')
   return { ...data, msgs }
 }
 
@@ -293,8 +293,8 @@ async function channelState() {
 async function restoreChannel() {
   await db.from('telegram_channels').update({ last_error: null, poll_errors: 0, last_msg_id: 2, last_polled_at: '2100-01-01T00:00:00Z' })
     .eq('username', 'testchannel_a')
-  await db.from('telegram_messages').update({ text: '돌파전자 신고가 돌파, HBM 수주 기대', views: 1200 }).eq('username', 'testchannel_a').eq('msg_id', 1)
-  await db.from('telegram_messages').update({ text: '급증바이오 거래대금 급증', views: 800 }).eq('username', 'testchannel_a').eq('msg_id', 2)
+  await db.from('telegram_messages').update({ text: '돌파전자 신고가 돌파, HBM 수주 기대' }).eq('username', 'testchannel_a').eq('msg_id', 1)
+  await db.from('telegram_messages').update({ text: '급증바이오 거래대금 급증' }).eq('username', 'testchannel_a').eq('msg_id', 2)
 }
 
 Deno.test({
@@ -317,7 +317,7 @@ Deno.test({
 })
 
 Deno.test({
-  name: 'telegram: renamed text class → stored text is kept, views still refresh',
+  name: 'telegram: renamed text class → stored text is kept',
   sanitizeResources: false,
   sanitizeOps: false,
   fn: async () => {
@@ -326,7 +326,7 @@ Deno.test({
       const r = await syncWithPage(page(post(1, 'tgme_widget_message_body') + post(2, 'tgme_widget_message_body')))
       assertEquals(r.ok, true, r.error)
       const s = await channelState()
-      assertEquals(s.msgs?.map((m) => [m.text, m.views]), [['돌파전자 신고가 돌파, HBM 수주 기대', 10], ['급증바이오 거래대금 급증', 10]])
+      assertEquals(s.msgs?.map((m) => m.text), ['돌파전자 신고가 돌파, HBM 수주 기대', '급증바이오 거래대금 급증'])
     } finally {
       await restoreChannel()
     }
@@ -353,7 +353,7 @@ Deno.test({
 // Each supabase-js request is one ~2.6 KB API log entry (log 2026-12-10), so a poll saves everything in one call.
 
 Deno.test({
-  name: 'telegram: a poll with `known` given is one database request; new post stored, old ones refreshed',
+  name: 'telegram: a poll with `known` given is one database request; new post stored, edited one updated, others untouched',
   sanitizeResources: false,
   sanitizeOps: false,
   fn: async () => {
@@ -362,7 +362,9 @@ Deno.test({
     globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input)
       if (url.startsWith('https://t.me/')) {
-        return Promise.resolve(new Response(page(post(1, 'tgme_widget_message_text') + post(2, 'tgme_widget_message_text') + post(3, 'tgme_widget_message_text')), { status: 200 }))
+        // post 1: text differs but not marked edited (left as stored); post 2: marked edited; post 3: new
+        const html = page(post(1, 'tgme_widget_message_text') + post(2, 'tgme_widget_message_text', undefined, true) + post(3, 'tgme_widget_message_text'))
+        return Promise.resolve(new Response(html, { status: 200 }))
       }
       dbRequests.push(`${init?.method ?? 'GET'} ${new globalThis.URL(url).pathname}`)
       return realFetch(input, init)
@@ -373,7 +375,7 @@ Deno.test({
       assertEquals([r.ok, r.new_posts, r.pages], [true, 1, 1], r.error)
       assertEquals(dbRequests, ['POST /rest/v1/rpc/telegram_save_poll'])
       const s = await channelState()
-      assertEquals(s.msgs?.map((m) => [m.msg_id, m.text, m.views]), [[1, 'changed format 1', 10], [2, 'changed format 2', 10], [3, 'changed format 3', 10]])
+      assertEquals(s.msgs?.map((m) => [m.msg_id, m.text]), [[1, '돌파전자 신고가 돌파, HBM 수주 기대'], [2, 'changed format 2'], [3, 'changed format 3']])
       const { data: ch } = await db.from('telegram_channels').select('last_msg_id, last_error, poll_errors, title').eq('username', 'testchannel_a').single()
       assertEquals(ch, { last_msg_id: 3, last_error: null, poll_errors: 0, title: 'Test Channel A' })
     } finally {
@@ -385,32 +387,52 @@ Deno.test({
 })
 
 Deno.test({
-  name: 'telegram_save_poll: empty text kept only for known posts; a changed text is gated again; duplicates ok',
+  name: 'telegram_save_poll: known posts written again only when marked edited and changed; empty text kept; duplicates ok',
   sanitizeResources: false,
   sanitizeOps: false,
   fn: async () => {
-    const p = (msg_id: number, text: string, views = 5) =>
-      ({ msg_id, ts: `2026-11-13T0${msg_id}:00:00Z`, text, views, forwarded_from: null, has_media: false, links: [], edited: false })
+    const p = (msg_id: number, text: string, edited = false) =>
+      ({ msg_id, ts: `2026-11-13T0${msg_id}:00:00Z`, text, views: 5, forwarded_from: null, has_media: false, links: [], edited })
+    const posts = async () =>
+      (await db.from('telegram_messages').select('msg_id, text, gated_at').eq('username', 'testchannel_a').order('msg_id')).data
+        ?.map((m) => [m.msg_id, m.text, m.gated_at === null])
+    const gateAll = () => db.from('telegram_messages').update({ gated_at: new Date().toISOString() }).eq('username', 'testchannel_a')
     try {
-      await db.from('telegram_messages').update({ gated_at: new Date().toISOString() }).eq('username', 'testchannel_a')
-      // post 3 exists already but is above `known` (last_msg_id lagged): written as it is, empty text included
+      await gateAll()
+      // post 3 exists already but is above `known` (last_msg_id lagged); it parses empty now, so its text is kept
       await db.from('telegram_messages').insert({ username: 'testchannel_a', msg_id: 3, ts: '2026-11-13T03:00:00Z', text: 'old 3' })
+      // `views` is still sent by a telegram-ingest deployed before 20261215000000: ignored
       const { error } = await db.rpc('telegram_save_poll', {
         p_channel: 'testchannel_a',
-        p_posts: [p(1, 'edited text'), p(2, ''), p(2, ''), p(3, ''), p(4, 'new 4')],
+        p_posts: [p(1, 'edited text', true), p(2, ''), p(2, ''), p(3, ''), p(4, 'new 4')],
         p_known: 2,
         p_last_msg_id: 4,
       })
       assertEquals(error, null)
-      const { data } = await db.from('telegram_messages').select('msg_id, text, views, gated_at').eq('username', 'testchannel_a').order('msg_id')
-      assertEquals(data?.map((m) => [m.msg_id, m.text, m.views, m.gated_at === null]), [
-        [1, 'edited text', 5, true], // changed text: gated again
-        [2, '급증바이오 거래대금 급증', 5, false], // parsed empty: text and gate kept, views refreshed
-        [3, '', 5, true],
-        [4, 'new 4', 5, true],
+      assertEquals(await posts(), [
+        [1, 'edited text', true], // marked edited, text changed: written, gated again
+        [2, '급증바이오 거래대금 급증', false], // not marked edited: not touched
+        [3, 'old 3', true], // parsed empty: stored text kept
+        [4, 'new 4', true],
       ])
       const { data: ch } = await db.from('telegram_channels').select('last_msg_id, title, backfill_before').eq('username', 'testchannel_a').single()
       assertEquals(ch, { last_msg_id: 4, title: 'Test Channel A', backfill_before: null })
+      // the next poll: post 1 still marked edited but unchanged (no-op, stays gated); post 2 reads differently without
+      // the edited mark (left as stored); post 4 edited again (written, gated again)
+      await gateAll()
+      const again = await db.rpc('telegram_save_poll', {
+        p_channel: 'testchannel_a',
+        p_posts: [p(1, 'edited text', true), p(2, 'parser reads it differently'), p(4, 'new 4, edited', true)],
+        p_known: 4,
+        p_last_msg_id: 4,
+      })
+      assertEquals(again.error, null)
+      assertEquals(await posts(), [
+        [1, 'edited text', false],
+        [2, '급증바이오 거래대금 급증', false],
+        [3, 'old 3', false],
+        [4, 'new 4, edited', true],
+      ])
     } finally {
       await db.from('telegram_messages').delete().eq('username', 'testchannel_a').in('msg_id', [3, 4])
       await db.from('telegram_messages').update({ gated_at: null }).eq('username', 'testchannel_a')
@@ -771,13 +793,16 @@ const getPost = async (msg_id: number) =>
 Deno.test('gate trigger: a page stored again keeps the tags; an edit resets gated_at', async () => {
   const gated = { label: 'market', stock_codes: ['900001'], gate_version: 'v5', gated_at: '2026-11-15T00:00:00Z' }
   await withGatePosts([gatePost(2001, '돌파전자 강세', gated)], async () => {
-    // a page fetched again, upserted as storePosts does (no gate columns)
-    await db.from('telegram_messages').upsert({ ...gatePost(2001, '돌파전자 강세'), views: 5 }, { onConflict: 'username,msg_id' })
+    // a page fetched again, saved as a backfill page is (telegram_save_posts, all posts as new): nothing changes
+    const save = (text: string, edited: boolean) => db.rpc('telegram_save_posts', {
+      p_channel: GATE_CH, p_known: 0, p_posts: [{ msg_id: 2001, ts: gatePost(2001, '').ts, text, edited }],
+    })
+    assertEquals((await save('돌파전자 강세', false)).error, null)
     assertEquals((await getPost(2001)).stock_codes, ['900001'])
     assert((await getPost(2001)).gated_at)
     // an edit: gated again on the next run
-    await db.from('telegram_messages').update({ text: '돌파전자 급락' }).eq('username', GATE_CH).eq('msg_id', 2001)
-    assertEquals((await getPost(2001)).gated_at, null)
+    assertEquals((await save('돌파전자 급락', true)).error, null)
+    assertEquals([(await getPost(2001)).text, (await getPost(2001)).gated_at], ['돌파전자 급락', null])
   })
 })
 
@@ -1177,7 +1202,6 @@ const xItem = (id: number, minutesAgo: number, over: Partial<XItem> = {}): XItem
   type: 'tweet',
   text: `post ${id}`,
   createdAt: new Date(Date.now() - minutesAgo * 60_000).toUTCString(),
-  likeCount: id,
   author: { id: '42', username: 'XTestAccount', name: 'X Test', description: 'Charts and stats', followers: 1234, isBlueVerified: true },
   ...over,
 })
@@ -1213,14 +1237,13 @@ Deno.test('pollAccounts: a new account is backfilled; later polls ask from the l
     assertEquals([acc.name, acc.x_user_id, acc.description, acc.followers, acc.verified, acc.last_error, !!acc.last_polled_at], ['X Test', '42', 'Charts and stats', 1234, true, null, true])
     const polledAt = Date.parse(acc.last_polled_at)
 
-    // next poll: from the last poll minus the overlap; the known post's counts refresh, the new one is added
-    answer = [xItem(1, 60, { likeCount: 99 }), xItem(4, 1)]
+    // next poll: from the last poll minus the overlap; the known post's text refreshes (an edit), the new one is added
+    answer = [xItem(1, 60, { text: 'post 1, edited' }), xItem(4, 1)]
     const s2 = await pollAccounts(db, source)
     assertEquals([asked[1].handles, asked[1].sinceTime!.getTime(), s2.new_posts], [[X_ACC], polledAt - 10 * 60_000, 1])
     assertEquals([asked[1].perAccount, typeof s2.items, s2.capped], [POLL_PER_ACCOUNT, 'number', undefined]) // well under the cap
     const posts = await xPosts()
-    assertEquals(posts.map((p) => p.text), ['post 4', 'post 1'])
-    assertEquals(posts[1].likes, 99)
+    assertEquals(posts.map((p) => p.text), ['post 4', 'post 1, edited'])
 
     // the actor fails: the error is reported, the poll time stays (the next run asks from the same point)
     acc = await xAccount()
@@ -1267,7 +1290,7 @@ Deno.test('X gate: posts are read with the post they quote, labeled and tagged; 
     assertEquals((await get('9100000000000000002')).label, 'noise')
 
     // a poll that sends the same text keeps the tags; an edit re-gates
-    await db.from('x_posts').update({ text: 'gm', likes: 5 }).eq('id', '9100000000000000002')
+    await db.from('x_posts').update({ text: 'gm' }).eq('id', '9100000000000000002')
     assert((await get('9100000000000000002')).gated_at, 'same text: still gated')
     await db.from('x_posts').update({ text: 'gm, and NVDA earnings tonight' }).eq('id', '9100000000000000002')
     assertEquals((await get('9100000000000000002')).gated_at, null)

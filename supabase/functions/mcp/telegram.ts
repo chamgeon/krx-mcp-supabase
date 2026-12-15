@@ -46,7 +46,6 @@ type Msg = {
   msg_id: number
   ts: string
   text: string
-  views: number | null
   forwarded_from: string | null
   has_media: boolean
   links: string[]
@@ -56,7 +55,7 @@ type Msg = {
   label: 'market' | 'noise' | null // set by the gate (telegram-ingest); null = not gated yet
 }
 
-const MSG_COLUMNS = 'username, msg_id, ts, text, views, forwarded_from, has_media, links, stock_codes, us_tickers, events, label'
+const MSG_COLUMNS = 'username, msg_id, ts, text, forwarded_from, has_media, links, stock_codes, us_tickers, events, label'
 
 // A telegram_feed row: a post plus its channel's counts in the window (the same on every row of a channel)
 type FeedRow = Msg & { is_today: boolean; in_window: number; today: number }
@@ -181,7 +180,6 @@ export function registerTelegramTools(server: McpServer, supabase: SupabaseClien
       channel: m.username,
       time: kst(m.ts),
       text: snippetOf ? snippetOf(m) : m.text.length > maxChars ? m.text.slice(0, maxChars) + '…' : m.text,
-      views: m.views,
       ...(m.forwarded_from ? { forwarded_from: m.forwarded_from } : {}),
       ...(m.has_media ? { has_media: true } : {}),
       ...(m.links.length ? { links: m.links.slice(0, 5) } : {}),

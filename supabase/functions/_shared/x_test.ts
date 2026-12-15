@@ -20,22 +20,20 @@ const post = (over: Partial<XItem> = {}): XItem => ({
   url: 'https://x.com/charliebilello/status/2123635272340689146',
   lang: 'en',
   createdAt: 'Fri Nov 20 04:31:18 +0000 2026',
-  viewCount: 15004,
-  likeCount: 80,
-  retweetCount: 12,
-  replyCount: 20,
   media: [{ type: 'photo', mediaUrl: 'https://pbs.twimg.com/media/HXim8wcXcAAcvgv.png' }],
   entities: { urls: [{ expanded_url: 'https://example.com/a' }, { expanded_url: 'https://example.com/a' }] },
   author: { id: '1413027896', username: 'charliebilello', name: 'Charlie Bilello' },
   ...over,
 })
 
-Deno.test('toRow: a post becomes a row: time, text without its trailing media link, images, links, counts', () => {
-  const r = toRow(post())!
+Deno.test('toRow: a post becomes a row: time, text without its trailing media link, images, links, no counts', () => {
+  // The actor's records carry engagement counts; they aren't kept (log 2026-12-15)
+  const r = toRow({ ...post(), viewCount: 15004, likeCount: 80, retweetCount: 12, replyCount: 20 } as XItem)!
   assertEquals([r.id, r.username, r.ts], ['2123635272340689146', 'charliebilello', '2026-11-20T04:31:18.000Z'])
   assertEquals(r.text, 'US IPO issuance has surged to $261 billion in 2026.')
   assertEquals([r.media, r.links], [['https://pbs.twimg.com/media/HXim8wcXcAAcvgv.png'], ['https://example.com/a']])
-  assertEquals([r.views, r.likes, r.reposts, r.replies, r.is_reply, r.quoted_text], [15004, 80, 12, 20, false, null])
+  assertEquals([r.is_reply, r.quoted_text], [false, null])
+  assertEquals(['views', 'likes', 'reposts', 'replies'].filter((k) => k in r), [])
 })
 
 Deno.test('toRow: retweets and records without an id, time or author are dropped; long posts use their full text', () => {

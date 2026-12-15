@@ -41,10 +41,6 @@ export type XItem = {
   isRetweet?: boolean
   isReply?: boolean
   noteTweet?: { text?: string } | null
-  viewCount?: number | null
-  likeCount?: number | null
-  retweetCount?: number | null
-  replyCount?: number | null
   quoted_tweet?: { id?: string; text?: string } | null
   quotedTweetPermalink?: string | null
   media?: { type?: string; mediaUrl?: string }[] | null
@@ -73,10 +69,6 @@ export type XPostRow = {
   quoted_url: string | null
   media: string[]
   links: string[]
-  views: number | null
-  likes: number | null
-  reposts: number | null
-  replies: number | null
 }
 
 /** A record → a row, or null for what isn't kept: retweets, other authors' posts, records without an id or time. */
@@ -102,10 +94,6 @@ export function toRow(it: XItem): XPostRow | null {
       const href = u.expanded_url ?? u.expandedUrl
       return href && /^https?:/.test(href) ? [href] : []
     }))],
-    views: it.viewCount ?? null,
-    likes: it.likeCount ?? null,
-    reposts: it.retweetCount ?? null,
-    replies: it.replyCount ?? null,
   }
 }
 
@@ -130,7 +118,8 @@ export function xquikPosts(token: string, fetcher: typeof fetch = fetch): PostSo
 async function savePosts(supabase: SupabaseClient, all: XPostRow[]) {
   const rows = [...new Map(all.map((r) => [r.id, r])).values()] // one row per id (an upsert can't take one twice)
   if (!rows.length) return
-  // Posts seen again refresh their counts (views grow for days); the text can change too (an edit)
+  // A post seen again (the poll's overlap) refreshes its text, which can change (an edit). Engagement counts (views,
+  // likes, reposts, replies) aren't kept (log 2026-12-15)
   const { error } = await supabase.from('x_posts').upsert(rows.map((r) => ({ ...r, fetched_at: new Date().toISOString() })), { onConflict: 'id' })
   if (error) throw new Error(`save posts: ${error.message}`)
 }

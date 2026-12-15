@@ -49,7 +49,7 @@ Deno.test('partsByPost: chunks grouped per wanted post, in order, with their tag
 
 Deno.test("asParts: a post shown as parts lists the parts' tags, not the whole post's; others unchanged", () => {
   const post = {
-    username: 'digest', msg_id: 7, ts: '2026-11-26T00:00:00Z', text: 'the whole digest', views: 1, forwarded_from: null,
+    username: 'digest', msg_id: 7, ts: '2026-11-26T00:00:00Z', text: 'the whole digest', forwarded_from: null,
     has_media: false, links: [], stock_codes: ['005930'], us_tickers: ['ANT', 'AZN', 'CPNG', 'META'],
     events: ['amd-short-report', 'anthropic-ipo'], label: 'market' as const,
   }

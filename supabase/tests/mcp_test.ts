@@ -784,11 +784,11 @@ async function withX(fn: () => Promise<void>) {
   const ago = (h: number) => new Date(Date.now() - h * 3600_000).toISOString()
   const p = await admin.from('x_posts').insert([
     { id: '1000000000000000001', username: XA, ts: ago(1), text: 'The S&P 500 fell 2% today', url: `https://x.com/${XA}/status/1000000000000000001`,
-      media: ['https://pbs.twimg.com/media/chart.png'], views: 15004, likes: 80, links: [], is_reply: false, quoted_text: null, quoted_url: null },
+      media: ['https://pbs.twimg.com/media/chart.png'], links: [], is_reply: false, quoted_text: null, quoted_url: null },
     { id: '1000000000000000002', username: XA, ts: ago(2), text: 'History often rhymes', url: `https://x.com/${XA}/status/1000000000000000002`,
-      media: [], views: null, likes: 5, links: [], is_reply: true, quoted_text: 'Silver prices tripled', quoted_url: 'https://x.com/a/status/9' },
+      media: [], links: [], is_reply: true, quoted_text: 'Silver prices tripled', quoted_url: 'https://x.com/a/status/9' },
     { id: '1000000000000000003', username: XA, ts: ago(24 * 10), text: 'an old post', url: `https://x.com/${XA}/status/1000000000000000003`,
-      media: [], views: null, likes: null, links: [], is_reply: false, quoted_text: null, quoted_url: null },
+      media: [], links: [], is_reply: false, quoted_text: null, quoted_url: null },
   ])
   if (p.error) throw new Error(p.error.message)
   // gate results: the first post is about NVDA and 돌파전자 and the test event; a fourth, newer post is noise
@@ -821,7 +821,8 @@ test('get_x_feed: one account, newest first, within days; quotes and chart image
     const f = await call('get_x_feed', { account: `@${XA}` })
     assertEquals([f.scope, f.count], ['one account', 2]) // the 10-day-old post is outside the default 3 days
     assertEquals(f.posts.map((p: Json) => p.text), ['The S&P 500 fell 2% today', 'History often rhymes'])
-    assertEquals([f.posts[0].images, f.posts[0].views, f.posts[0].account], [['https://pbs.twimg.com/media/chart.png'], 15004, `@${XA}`])
+    assertEquals([f.posts[0].images, f.posts[0].account], [['https://pbs.twimg.com/media/chart.png'], `@${XA}`])
+    assertEquals(['views', 'likes'].filter((k) => k in f.posts[0]), []) // engagement counts aren't kept (log 2026-12-15)
     assertEquals([f.posts[1].reply, f.posts[1].quoting.text], [true, 'Silver prices tripled'])
     assertEquals((await call('get_x_feed', { account: XA, days: 30 })).count, 3)
     assertEquals((await call('get_x_feed', { account: XA, query: 's&p FELL' })).posts.map((p: Json) => p.link), [`https://x.com/${XA}/status/1000000000000000001`])

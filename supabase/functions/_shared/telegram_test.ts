@@ -52,21 +52,20 @@ Deno.test('parsePage reads posts, skips embeds and posts without a time', () => 
   assertEquals(page.posts.map((p) => p.msg_id), [101, 102])
 })
 
-Deno.test('parsePage: text, links, views and flags of a post', () => {
+Deno.test('parsePage: text, links and flags of a post (no views)', () => {
   const [p] = parsePage(HTML, 'stocknews').posts
   assertEquals(p.text, '첫 줄\n둘째 줄 link dup app') // own text only, not the quoted reply
   assertEquals(p.links, ['https://example.com/a']) // deduped, http(s) only
-  assertEquals(p.views, 1200)
+  assertEquals('views' in p, false) // not kept (log 2026-12-15)
   assertEquals(p.forwarded_from, 'Other Channel')
   assertEquals(p.has_media, true)
   assertEquals(p.edited, true)
   assertEquals(p.ts, '2026-11-13T01:02:03+00:00')
 })
 
-Deno.test('parsePage: document title becomes text, M views', () => {
+Deno.test('parsePage: document title becomes text', () => {
   const p = parsePage(HTML, 'stocknews').posts[1]
   assertEquals(p.text, '[report.pdf]')
-  assertEquals(p.views, 4_090_000)
   assertEquals(p.has_media, true)
   assertEquals(p.edited, false)
   assertEquals(p.forwarded_from, null)
@@ -172,7 +171,6 @@ realPageTest('real page: 20 posts, in order, with clean text', () => {
     assertEquals(new Date(p.ts).toISOString().slice(0, 4), '2026', `${p.msg_id} ts`)
     assertEquals(/<[a-z/]/i.test(p.text), false, `${p.msg_id} has HTML left in its text`)
     assertEquals(p.links.every((l) => /^https?:\/\//.test(l)), true, `${p.msg_id} links`)
-    assertEquals(p.views === null || p.views > 0, true, `${p.msg_id} views`)
   }
   assertEquals(page.posts.filter((p) => p.text.length > 0).length, 20)
 })

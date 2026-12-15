@@ -24,11 +24,10 @@ export type TgPost = {
   msg_id: number
   ts: string
   text: string
-  views: number | null
   forwarded_from: string | null
   has_media: boolean
   links: string[]
-  edited: boolean
+  edited: boolean // the page marks it edited: a stored post is written again only then (telegram_save_posts)
 }
 
 export type TgPage = { title: string | null; posts: TgPost[] }
@@ -41,15 +40,6 @@ export function channelName(input: string): string | null {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
-
-/** "1.2K" → 1200, "4.09M" → 4090000 */
-function parseViews(s: string | null | undefined): number | null {
-  if (!s) return null
-  const m = s.trim().match(/^([\d.]+)\s*([KM]?)$/i)
-  if (!m) return null
-  const n = parseFloat(m[1]) * (m[2].toUpperCase() === 'M' ? 1e6 : m[2].toUpperCase() === 'K' ? 1e3 : 1)
-  return Math.round(n)
-}
 
 // ---- Where pages are fetched from ----
 // Telegram hides some channels' previews from India: t.me/s/stockbot redirects from ap-south-1 (Mumbai) but loads from
@@ -211,7 +201,6 @@ export function parsePage(html: string, channel: string): TgPage {
       msg_id: Number(id),
       ts,
       text,
-      views: parseViews(el.querySelector('.tgme_widget_message_views')?.textContent),
       forwarded_from: el.querySelector('.tgme_widget_message_forwarded_from_name')?.textContent?.trim() || null,
       has_media: !!el.querySelector(
         '.tgme_widget_message_photo_wrap, .tgme_widget_message_video_player, .tgme_widget_message_document, .tgme_widget_message_roundvideo_player',
@@ -236,33 +225,23 @@ export type SyncResult = {
 }
 
 /**
- * Stores posts from one page (backfillChannel; syncChannel saves through telegram_save_poll, which does the same in
- * SQL). Posts are stored untagged: the gate (telegram-ingest, ./gate.ts) labels and tags them
- * afterwards, and the upserts never touch its columns, so a page fetched again keeps its tags. `seen` posts only get
- * views/text refreshed; a post that parses empty now (format change, or a caption-less edit) keeps its stored text.
- * A changed text is gated again (a trigger resets gated_at).
+ * Stores a backfill page: posts older than anything stored, so all of them are new (p_known 0). A page fetched again
+ * after an interruption changes nothing, unless a post's text changed. The rule is telegram_save_posts' (migration
+ * 20261215000000), the same as a poll's (telegram_save_poll). Posts are stored untagged: the gate (telegram-ingest,
+ * ./gate.ts) labels and tags them afterwards, and the save never touches its columns.
  */
-async function storePosts(supabase: SupabaseClient, channel: string, fresh: TgPost[], seen: TgPost[]) {
-  if (fresh.length) {
-    const rows = fresh.map((p) => ({ username: channel, ...p }))
-    const { error } = await supabase.from('telegram_messages').upsert(rows, { onConflict: 'username,msg_id' })
-    if (error) throw new Error(`save posts: ${error.message}`)
-  }
-  const withText = seen.filter((p) => p.text).map((p) => ({ username: channel, ...p }))
-  const noText = seen.filter((p) => !p.text).map(({ text: _t, ...p }) => ({ username: channel, ...p }))
-  for (const rows of [withText, noText]) {
-    if (!rows.length) continue
-    const { error } = await supabase.from('telegram_messages').upsert(rows, { onConflict: 'username,msg_id' })
-    if (error) throw new Error(`update posts: ${error.message}`)
-  }
+async function storePosts(supabase: SupabaseClient, channel: string, posts: TgPost[]) {
+  const { error } = await supabase.rpc('telegram_save_posts', { p_channel: channel, p_posts: posts, p_known: 0 })
+  if (error) throw new Error(`save posts: ${error.message}`)
 }
 
 const oldestOf = (posts: TgPost[]) => posts.reduce((a, p) => (p.msg_id < a.msg_id ? p : a))
 
 /**
  * Fetches a channel's newest page and, if there's a gap since the last poll, earlier pages until it reaches posts we
- * already have (or `sinceTs` for a first backfill), up to `maxPages`. Upserts the posts (views change over time) and
- * updates the channel's poll state.
+ * already have (or `sinceTs` for a first backfill), up to `maxPages`. Saves the new posts, and known ones the page marks
+ * edited whose text changed (telegram_save_posts: other posts aren't written again), and updates the channel's poll
+ * state.
  *
  * A first sync (no posts yet) with `sinceTs` that stops at `maxPages` before reaching it records a pending backfill
  * (backfill_* columns), for backfillChannel to continue from the oldest post fetched. `firstPage`: the newest page,
@@ -406,7 +385,7 @@ export async function backfillChannel(
         return { ...result, done: true }
       }
       // Older than anything stored; a page fetched again after an interruption is upserted the same way
-      await storePosts(supabase, channel, page.posts, [])
+      await storePosts(supabase, channel, page.posts)
       result.new_posts += page.posts.length
       const oldest = oldestOf(page.posts)
       // As dates: post times are t.me's datetime attribute, backfill_since is Postgres's rendering

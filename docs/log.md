@@ -388,7 +388,28 @@ What was done and why. Oldest first; new entries go at the bottom.
 - Same fix for X (`ensureAccount`: one Apify call, as for a new account; reactivated only if it has posts) and
   YouTube (`ensureChannel`: its feed). A failed check leaves the account/channel inactive and its posts kept.
 
+## 2026-12-15 — Telegram posts are written once, then only on edits (save timeouts)
+- telegram-ingest failed 3 times since 12-13 with "save posts: canceling statement due to statement timeout" (8 s), on
+  a poll saving ~20 posts. Postgres log: the statement was cancelled while the trigram index on `text`
+  (`telegram_messages_text_trgm_idx`, 20 MB) flushed its 4 MB GIN pending list; the next writer waited 6.4 s for it.
+- Why the list filled: every poll upserted every post on its pages to refresh `views`: 1.88M updates on ~7,200 rows,
+  ~470k of them not in place, each writing all 7 indexes. Tested locally (PG 17.11, as production): a post over ~2 KB
+  (1,064 stored) is never updated in place, whatever the page's free space: its stored text is compressed or out of
+  line and the new value isn't, so `text` compares as changed. Short posts move only when their page is full.
+- Now (migration 20261215000000, `telegram_save_posts`): only new posts and posts the page marks edited reach the
+  upsert, and a stored one is written only when its text changed (a second edit is caught; empty text keeps the stored
+  one). 13% of posts carry the edited mark. Live check of all 22 channels' newest pages (423 posts): no text change
+  without it. A 20-post poll: 127 KB of WAL → 286 B, no row written. The backfill path uses the same function.
+- Views and X's views / likes / reposts / replies are no longer kept (nothing sorted or filtered by them): stage 1 stops
+  writing and returning them. No tool input or outputSchema uses them, so cached tool lists keep working; only
+  get_x_feed's description promised "view and like counts" (missed by the first search, fixed after deploy; clients
+  that cached it see the old text until they refresh, harmless: the fields are just absent). WAL baseline for the
+  effect: 61 GB since 10-02 (~0.9 GB a day), `pg_stat_wal`.
+
 ## Open
+- Stage 2 of 12-15, after stage 1 has run a day with clean runs and no tool-call errors: recreate `telegram_feed`
+  without `views` (drop + create), then drop `telegram_messages.views` / `edited` and `x_posts.views` / `likes` /
+  `reposts` / `replies`. Not before: the mcp deployed until then selects `views` from the table directly.
 - Cold calls: move the database to us-east-1 when latency becomes a problem (decided 12-10; new project + data
   migration; the Seoul ingest jobs would then write across the Pacific). Set aside: keep-warm ping, keys-in-worker
   (≤ ~60 ms a call), answering `server/discover` on the landing copy (may make tool calls colder; test first).

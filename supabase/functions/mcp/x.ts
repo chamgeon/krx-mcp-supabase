@@ -60,15 +60,12 @@ type PostRow = {
   quoted_url: string | null
   media: string[]
   links: string[]
-  views: number | null
-  likes: number | null
-  reposts: number | null
   label: 'market' | 'noise' | null // set by the gate (x-ingest); null = not gated yet
   stock_codes: string[]
   us_tickers: string[]
   events: string[]
 }
-const POST_COLUMNS = 'id, username, ts, text, url, is_reply, quoted_text, quoted_url, media, links, views, likes, reposts, ' +
+const POST_COLUMNS = 'id, username, ts, text, url, is_reply, quoted_text, quoted_url, media, links, ' +
   'label, stock_codes, us_tickers, events'
 
 type Names = { kr: Map<string, string>; us: Map<string, string> }
@@ -85,8 +82,6 @@ function present(p: PostRow, names: Names = { kr: new Map(), us: new Map() }) {
     ...(p.us_tickers?.length ? { us_stocks: p.us_tickers.map((t) => ({ ticker: t, name: names.us.get(t) ?? null })) } : {}),
     ...(p.events?.length ? { events: p.events } : {}),
     ...(p.label === 'noise' ? { noise: true } : {}), // only shown with include_noise
-    ...(p.views != null ? { views: p.views } : {}),
-    ...(p.likes != null ? { likes: p.likes } : {}),
     link: p.url,
   }
 }
@@ -324,7 +319,7 @@ export function registerXTools(server: McpServer, supabase: SupabaseClient, user
       description:
         "Recent posts from the user's followed X accounts (all collected accounts if they follow none), newest first: " +
         'text, time, the post it quotes, image links (often charts), the stocks it mentions (KR: stocks, US: ' +
-        'us_stocks) and the events it is about, view and like counts, and a link. Posts are labeled as they arrive and ' +
+        'us_stocks) and the events it is about, and a link. Posts are labeled as they arrive and ' +
         'noise is hidden. With query, only posts containing all its words. Reposts are not collected.',
       inputSchema: z.object({
         account: z.string().optional().describe('one account: @handle'),
