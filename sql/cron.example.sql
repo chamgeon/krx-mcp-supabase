@@ -144,7 +144,8 @@ select cron.schedule(
   $$
   select net.http_post(
     url := 'https://<PROJECT_REF>.supabase.co/functions/v1/youtube-ingest',
-    headers := jsonb_build_object('Content-Type', 'application/json', 'x-ingest-secret', '<INGEST_SECRET>'),
+    -- x-region: from Mumbai the RSS feeds answer 503 every day ~12:00–17:00 KST (log 2026-12-22)
+    headers := jsonb_build_object('Content-Type', 'application/json', 'x-region', 'ap-northeast-2', 'x-ingest-secret', '<INGEST_SECRET>'),
     body := '{}'::jsonb,
     timeout_milliseconds := 150000
   );

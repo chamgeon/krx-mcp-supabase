@@ -23,7 +23,7 @@ import { monitored, refuse } from '../_shared/ops.ts'
 import { fetchRetry } from '../_shared/net.ts'
 import { BOK_BASE, BONDS, chartDate, FX, inIndexHours, INDICES, type Kind, parseChart, parseEcosBaseRate, parseIndex, type Quote } from './parse.ts'
 import YahooFinance from 'jsr:@gadicc/yahoo-finance2@4.0.5'
-import { cleanupLooksRight, GLOBAL, marketQuoteOf, MENTION_DAYS, QUOTE_BATCH, toYahoo, trackedTickers, US_INDICES, US_YIELDS, usQuoteOf, type UsQuote } from './us.ts'
+import { cleanupLooksRight, GLOBAL, marketQuoteOf, MENTION_DAYS, QUOTE_BATCH, toYahoo, trackedTickers, untracked, US_INDICES, US_YIELDS, usQuoteOf, type UsQuote } from './us.ts'
 
 const INGEST_SECRET = Deno.env.get('INGEST_SECRET')!
 // ECOS's public "sample" key until there's a registered one (12-01: sign-up unavailable). It returns at most 10 rows
@@ -228,17 +228,25 @@ async function usSet() {
   let removed = 0
   let cleanup_skipped: string | undefined
   if (stocks.length) {
-    const keep = tracked.map((t) => `"${t.ticker.replace(/"/g, '')}"`).join(',')
-    const { data: gone, error: gErr } = await supabase.from('us_quotes').select('ticker').not('ticker', 'in', `(${keep})`)
-    if (gErr) throw new Error(`us_quotes cleanup: ${gErr.message}`)
-    const { count: have } = await supabase.from('us_quotes').select('ticker', { count: 'exact', head: true })
-    const n = gone?.length ?? 0
-    if (n && !cleanupLooksRight(n, have ?? 0, mentioned.size, listed.size)) {
-      cleanup_skipped = `would remove ${n} of ${have} quotes (${listed.size} of ${mentioned.size} mentioned tickers listed)`
-    } else if (n) {
-      const { data, error } = await supabase.from('us_quotes').delete().not('ticker', 'in', `(${keep})`).select('ticker')
+    // The stored tickers are read and compared here: a `not.in.(every tracked ticker)` filter put ~15 KB in the URL
+    // and failed from 1,207 tickers on (HTTP/2 stream error, log 2026-12-22). Only the few that go are sent back.
+    const stored: string[] = []
+    for (let from = 0; ; from += 1000) { // the API returns at most 1,000 rows a request
+      const { data, error } = await supabase.from('us_quotes').select('ticker').order('ticker').range(from, from + 999)
       if (error) throw new Error(`us_quotes cleanup: ${error.message}`)
-      removed = data?.length ?? 0
+      stored.push(...(data ?? []).map((r) => r.ticker as string))
+      if ((data?.length ?? 0) < 1000) break
+    }
+    const gone = untracked(stored, tracked)
+    const n = gone.length
+    if (n && !cleanupLooksRight(n, stored.length, mentioned.size, listed.size)) {
+      cleanup_skipped = `would remove ${n} of ${stored.length} quotes (${listed.size} of ${mentioned.size} mentioned tickers listed)`
+    } else if (n) {
+      for (let i = 0; i < n; i += 200) {
+        const { data, error } = await supabase.from('us_quotes').delete().in('ticker', gone.slice(i, i + 200)).select('ticker')
+        if (error) throw new Error(`us_quotes cleanup: ${error.message}`)
+        removed += data?.length ?? 0
+      }
     }
   }
 

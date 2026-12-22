@@ -121,6 +121,12 @@ export function usQuoteOf(q: YQuote | undefined, ticker: string, because: 'menti
 export const CLEANUP_MAX_SHARE = 0.2
 export const LISTED_MIN_SHARE = 0.9
 
+/** The stored tickers no longer tracked (the quotes the cleanup removes). */
+export function untracked(stored: string[], tracked: { ticker: string }[]): string[] {
+  const keep = new Set(tracked.map((t) => t.ticker))
+  return stored.filter((t) => !keep.has(t))
+}
+
 /** Whether removing `n` of `have` stored quotes is a normal cleanup, given how many mentioned tickers were listed. */
 export function cleanupLooksRight(n: number, have: number, mentioned: number, listed: number): boolean {
   if (mentioned && listed < mentioned * LISTED_MIN_SHARE) return false

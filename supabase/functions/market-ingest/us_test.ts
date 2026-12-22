@@ -4,7 +4,7 @@
 // Run from the repo root: deno task test
 
 import { assertEquals } from 'jsr:@std/assert@1.0.19'
-import { cleanupLooksRight, extendedOf, FIXED_ETFS, GLOBAL, marketQuoteOf, toYahoo, trackedTickers, US_INDICES, US_YIELDS, usQuoteOf } from './us.ts'
+import { cleanupLooksRight, extendedOf, FIXED_ETFS, GLOBAL, marketQuoteOf, toYahoo, trackedTickers, untracked, US_INDICES, US_YIELDS, usQuoteOf } from './us.ts'
 
 const FILE = new URL('./fixtures/yahoo_quote_20261126_1426.json', import.meta.url)
 const HAVE = (() => {
@@ -99,4 +99,11 @@ Deno.test('cleanupLooksRight: a few quotes leave each day; most of them at once,
   assertEquals(cleanupLooksRight(8, 20, 20, 20), true) // a small table: up to 10 at a time
   assertEquals(cleanupLooksRight(600, 687, 675, 675), false) // the mention scan came back short
   assertEquals(cleanupLooksRight(5, 687, 675, 300), false) // us_symbols half-loaded: most mentions "not listed"
+})
+
+Deno.test('untracked: stored tickers not in the tracked list, in stored order', () => {
+  const tracked = [{ ticker: 'AAPL' }, { ticker: 'BRK.B' }, { ticker: 'NVDA' }]
+  assertEquals(untracked(['AAPL', 'BRK.B', 'OLD', 'NVDA', 'ZZZ'], tracked), ['OLD', 'ZZZ'])
+  assertEquals(untracked(['AAPL'], tracked), [])
+  assertEquals(untracked([], tracked), [])
 })

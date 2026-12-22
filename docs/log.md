@@ -406,7 +406,34 @@ What was done and why. Oldest first; new entries go at the bottom.
   that cached it see the old text until they refresh, harmless: the fields are just absent). WAL baseline for the
   effect: 61 GB since 10-02 (~0.9 GB a day), `pg_stat_wal`.
 
+## 2026-12-20 — Muse (Meta's agent) connects with a manual OAuth client
+- Muse asks for a client ID: unlike Claude and ChatGPT, it doesn't register itself (dynamic client registration).
+- **Decided:** a manual OAuth app in Supabase → Authentication → OAuth Server: public (no secret, PKCE), grants
+  authorization_code + refresh_token, redirect `https://agent.meta.ai/api/hatch/oauth/callback`. The user enters its
+  client ID (`auth.oauth_clients.id`) with the MCP URL. Works (12-21).
+- Any other client that asks for a client ID: the same, with its own redirect URI; if it requires a secret, make the app
+  confidential. Login still needs the Google test user and `ALLOWED_USERS`.
+
+## 2026-12-22 — youtube-ingest moved to Seoul (feed 503s from Mumbai)
+- Every youtube-ingest run ran in ap-south-1 (no `x-region`). Its RSS feeds answer 503 every day ~12:00–17:00 KST, all
+  channels at once; failed runs 8/day (12-16..18) → 23 on 12-22, with the window widening from ~15:00. Channels fall to
+  hourly retries; nothing lost (a feed lists the last 15 uploads), new videos up to ~1 h late, hourly alerts.
+- A Seoul vs Mumbai test at 17:01 KST was inconclusive (the window had just closed; both ok).
+- **Decided:** cron sends `x-region: ap-northeast-2`, like the other ingest jobs.
+- Not a fault: the 17 pending transcripts are mostly `UCupvZG-5ko_eiXAupbDfxWw` (~30% of its videos never get one);
+  `none` has been ~25% of videos a week since 11-30.
+
+## 2026-12-22 — market-ingest-us: cleanup compares tickers in code (URL too long)
+- Every run from 06:18 KST failed at `us_quotes cleanup`: its `not.in.(every tracked ticker)` filter put ~15.3 KB in
+  the URL; 1,204 tickers worked, 1,207 got "http2 error: stream error". Quotes stayed fresh (upserts run before it);
+  stale tickers weren't removed, and every run alerted.
+- Now: read the stored tickers (pages of 1,000), compare in code (`untracked`), delete only the ones that go
+  (`in`, 200 at a time). Same safety check (`cleanupLooksRight`).
+
 ## Open
+- youtube-ingest from Seoul (12-22): check 12-23 12:00–17:00 KST for feed 503s
+  (`ingest_runs`, `summary->>'ran_in'`). If they persist: count feed 503s as warnings, not failures, or poll less often
+  in that window.
 - Stage 2 of 12-15, after stage 1 has run a day with clean runs and no tool-call errors: recreate `telegram_feed`
   without `views` (drop + create), then drop `telegram_messages.views` / `edited` and `x_posts.views` / `likes` /
   `reposts` / `replies`. Not before: the mcp deployed until then selects `views` from the table directly.
