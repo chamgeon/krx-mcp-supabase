@@ -1,28 +1,44 @@
 // Polls every active YouTube channel in public.youtube_channels for new uploads (its RSS feed) and fetches the
-// transcripts of videos still waiting for one (an Apify actor); see ../_shared/youtube.ts.
+// transcripts of videos still waiting for one (an Apify actor); hourly, reads the /videos page of channels the feed
+// couldn't fetch for an hour. See ../_shared/youtube.ts.
 //
-// Called by pg_cron every 5 minutes (sql/cron.example.sql). Protected by the x-ingest-secret header.
+// Called by pg_cron (sql/cron.example.sql). Protected by the x-ingest-secret header.
 //
-//   POST /functions/v1/youtube-ingest                      -> poll all active channels, then fetch due transcripts
+//   POST /functions/v1/youtube-ingest                      -> every 5 min: poll all active channels, then due transcripts
 //   POST /functions/v1/youtube-ingest?channel=UC…          -> poll one channel (transcripts too)
+//   POST /functions/v1/youtube-ingest?mode=pages           -> hourly (job youtube-pages): sweep unresolved channels
 //
-// A channel's first poll stores its newest 5 videos (the backfill); later polls, every newer one. Transcripts run only
-// when APIFY_API_KEY is set: up to 10 videos a run, newest first. A video whose transcript isn't there yet (captions
-// take a while; a live stream has none until it ends) is retried after 15 min, 30 min, 1 h … 8 h, and given up on 48 h
-// after it was published. A feed answering 5xx (or not in 5 s) is tried 3 times; a slow run leaves the rest for the
-// next one (POLLS_BY_MS, TRANSCRIPTS_BY_MS). A channel failing 3 polls in a row is retried at most
-// hourly. Returns 500 when such a failing channel fails again or the transcript call fails as a whole, so ingest_runs
-// records it and the operator is alerted (hourly at most); a channel's first or second failure is only recorded.
+// Feed polls: a channel's first poll stores its newest 5 videos (the backfill); later polls, every newer one.
+// Transcripts run only when APIFY_API_KEY is set: up to 10 videos a run, newest first. A video whose transcript isn't
+// there yet (captions take a while; a live stream has none until it ends) is retried after 15 min, 30 min, 1 h … 8 h,
+// and given up on 48 h after it was published. A feed answering 5xx (or not in 5 s) is tried 3 times; a slow run leaves
+// the rest for the next one (POLLS_BY_MS, TRANSCRIPTS_BY_MS).
+//
+// Every channel is polled every run, and a failed feed doesn't fail the run: the feed answers 503 to a third of polls
+// ~12:00–17:00 KST, from any IP (log 2026-12-27). A channel with no successful fetch for an hour is "unresolved" and is
+// read from its /videos page by the hourly sweep; a sweep that fails is what alerts. The 5-minute run fails (and
+// alerts) only when the transcript call fails as a whole; '?channel=' reports its channel's failure too.
 
 import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
-import { deadline, isDue, monitored, refuse } from '../_shared/ops.ts'
-import { alertingFailures, apifyTranscripts, pollChannel, type PollResult, transcriptBatch, type TranscriptSummary } from '../_shared/youtube.ts'
+import { deadline, monitored, refuse } from '../_shared/ops.ts'
+import {
+  apifyTranscripts,
+  pollChannel,
+  type PollResult,
+  sweepChannel,
+  type SweepResult,
+  transcriptBatch,
+  type TranscriptSummary,
+  UNRESOLVED_AFTER_MS,
+} from '../_shared/youtube.ts'
 
 // The run's budget (150 s in all): no channel's poll starts after POLLS_BY_MS (a hung feed takes ~18 s: 3 tries of 5 s),
 // and the transcript call (up to 110 s) only before TRANSCRIPTS_BY_MS. Skipped work is the next run's.
 const POLLS_BY_MS = 25_000
 const TRANSCRIPTS_BY_MS = 30_000
+// The sweep: no channel starts after this (a channel is ~1–6 pages of ~0.3–0.5 s; 2 tries of 10 s at worst each)
+const SWEEP_BY_MS = 100_000
 
 const INGEST_SECRET = Deno.env.get('INGEST_SECRET')!
 const APIFY_API_KEY = Deno.env.get('APIFY_API_KEY')
@@ -33,25 +49,29 @@ const supabase = createClient(
   { auth: { persistSession: false } },
 )
 
-Deno.serve(monitored('youtube-ingest', supabase, async (req) => {
-  const runStart = Date.now()
+const pagesMode = (req: Request) => new URL(req.url).searchParams.get('mode') === 'pages'
+
+Deno.serve(monitored((req) => (pagesMode(req) ? 'youtube-pages' : 'youtube-ingest'), supabase, async (req) => {
   const denied = refuse(req, INGEST_SECRET)
   if (denied) return denied
+  return pagesMode(req) ? await sweep() : await poll(req)
+}))
+
+async function poll(req: Request): Promise<Response> {
+  const runStart = Date.now()
   const only = new URL(req.url).searchParams.get('channel')
-  let q = supabase.from('youtube_channels').select('channel_id, poll_errors, last_polled_at').eq('active', true)
+  let q = supabase.from('youtube_channels').select('channel_id').eq('active', true)
   if (only) q = q.eq('channel_id', only)
   const { data: channels, error } = await q.order('last_polled_at', { ascending: true, nullsFirst: true })
   if (error) return Response.json({ error: error.message }, { status: 500 })
 
-  // A failing channel (e.g. deleted) is retried at most hourly, unless asked for by name
-  const due = (channels ?? []).filter((c) => only || isDue(c))
   const results: PollResult[] = []
   const pollsBy = deadline(POLLS_BY_MS, runStart)
-  for (const c of due) {
+  for (const c of channels ?? []) {
     if (pollsBy.passed()) break // the oldest-polled go first, so the rest are first next run
     results.push(await pollChannel(supabase, c.channel_id))
   }
-  const deferred = due.length - results.length
+  const deferred = (channels?.length ?? 0) - results.length
 
   let transcripts: TranscriptSummary | { error: string } | { skipped: string } | null = null
   if (APIFY_API_KEY && deadline(TRANSCRIPTS_BY_MS, runStart).passed()) {
@@ -64,18 +84,51 @@ Deno.serve(monitored('youtube-ingest', supabase, async (req) => {
     }
   }
 
-  // A one-off feed error is in `results` and on the channel, but not an alert ('?channel=' always reports)
-  const failed = only ? results.filter((r) => !r.ok) : alertingFailures(results)
+  // A failed feed is in `results` (the report counts them) and on the channel, but not a failed run
+  const failedChannel = only && results.some((r) => !r.ok)
+  const transcriptError = transcripts && 'error' in transcripts && transcripts.error
   return Response.json(
     {
       ran_in: HERE_REGION,
       polled: results.length,
-      skipped: (channels?.length ?? 0) - due.length,
+      feed_failed: results.filter((r) => !r.ok).length,
       ...(deferred ? { deferred } : {}),
       new_videos: results.reduce((n, r) => n + r.new_videos, 0),
       results,
       transcripts,
     },
-    { status: failed.length || (transcripts && 'error' in transcripts && transcripts.error) ? 500 : 200 },
+    { status: failedChannel || transcriptError ? 500 : 200 },
   )
-}))
+}
+
+/** The hourly sweep: each active channel with no successful fetch for UNRESOLVED_AFTER_MS, from its /videos page. */
+async function sweep(): Promise<Response> {
+  const runStart = Date.now()
+  const before = new Date(runStart - UNRESOLVED_AFTER_MS).toISOString()
+  const { data: channels, error } = await supabase.from('youtube_channels').select('channel_id')
+    .eq('active', true).or(`last_ok_at.is.null,last_ok_at.lt.${before}`)
+    .order('last_ok_at', { ascending: true, nullsFirst: true })
+  if (error) return Response.json({ error: error.message }, { status: 500 })
+
+  const results: SweepResult[] = []
+  const sweepBy = deadline(SWEEP_BY_MS, runStart)
+  for (const c of channels ?? []) {
+    if (sweepBy.passed()) break // the longest unresolved go first; the rest are next hour's
+    results.push(await sweepChannel(supabase, c.channel_id))
+  }
+  const deferred = (channels?.length ?? 0) - results.length
+  const failed = results.filter((r) => !r.ok)
+  return Response.json(
+    {
+      ran_in: HERE_REGION,
+      unresolved: channels?.length ?? 0,
+      swept: results.length,
+      resolved: results.length - failed.length,
+      ...(deferred ? { deferred } : {}),
+      pages: results.reduce((n, r) => n + r.pages, 0),
+      new_videos: results.reduce((n, r) => n + r.new_videos, 0),
+      results,
+    },
+    { status: failed.length ? 500 : 200 },
+  )
+}

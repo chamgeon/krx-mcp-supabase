@@ -256,6 +256,12 @@ A new channel's first poll keeps its newest 5 videos; after that every new uploa
 that isn't there yet (captions take a while after upload; a live stream has none until it ends) is retried after
 15 min, 30 min, 1 h … up to every 8 h, and given up on 48 h after the video was published.
 
+The feed answers 503 to about a third of polls every day ~12:00–17:00 KST, from any IP. A failed feed poll doesn't
+fail the run: every channel is polled again 5 minutes later. A channel with no successful fetch for an hour is read by
+the hourly `youtube-pages` job (`youtube-ingest?mode=pages`) from its `/videos` page, and each new video's watch page
+for its exact upload time (live streams and Shorts aren't on that page: they wait for the feed). A failed sweep is what
+alerts, and the 18:00 report counts the pages fetched.
+
 ```sql
 -- Videos and their transcript state
 select c.title, v.published_at, v.title, v.transcript_status, length(v.transcript) chars, v.attempts, v.last_error
@@ -266,6 +272,9 @@ update youtube_videos set transcript_status = 'pending', next_attempt_at = now()
 
 -- Stop polling a channel (its videos stay)
 update youtube_channels set active = false where channel_id = '<UC…>';
+
+-- Channels by their last successful fetch (feed or page) and the feed's failures in a row
+select channel_id, title, last_ok_at, poll_errors, last_error from youtube_channels where active order by last_ok_at;
 ```
 
 #### X (Twitter) posts

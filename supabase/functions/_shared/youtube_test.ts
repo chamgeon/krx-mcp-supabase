@@ -3,11 +3,10 @@
 
 import { assert, assertEquals, assertRejects } from 'jsr:@std/assert@1.0.19'
 import {
-  alertingFailures, clock, fetchFeed, FEED_ATTEMPTS, type FeedEntry, GIVE_UP_AFTER_MS, guessLanguage, outcomeOf, parseFeed, resolveChannel, RETRY_MINUTES, videoIdOf,
+  clock, embeddedJson, fetchFeed, FEED_ATTEMPTS, type FeedEntry, GIVE_UP_AFTER_MS, guessLanguage, outcomeOf, parseFeed, parseVideosPage, parseWatchPage, resolveChannel, RETRY_MINUTES, videoIdOf,
   type Segment, transcriptMatches, transcriptPart,
 } from './youtube.ts'
 import { NetworkError } from './net.ts'
-import { FAILING_AFTER } from './ops.ts'
 
 // Trimmed copy of youtube.com/feeds/videos.xml (only the parts parseFeed reads), with a Short and a broken entry
 const FEED = `<?xml version="1.0" encoding="UTF-8"?>
@@ -101,11 +100,6 @@ Deno.test('guessLanguage: Hangul titles ko, kana ja, others en; an empty feed st
   assertEquals(guessLanguage(feed('Some Channel', ['오늘의 시황', '미 증시 마감', 'FOMC live'])), 'ko')
   assertEquals(guessLanguage(feed('テレ東BIZ', ['日経平均が反発', 'NY市場ニュース'])), 'ja')
   assertEquals(guessLanguage(feed(null, [])), 'ko')
-})
-
-Deno.test('alertingFailures: only channels that are now failing (FAILING_AFTER bad polls in a row) alert', () => {
-  const r = (channel: string, ok: boolean, errors: number) => ({ channel, ok, new_videos: 0, errors })
-  assertEquals(alertingFailures([r('a', true, 0), r('b', false, 1), r('c', false, FAILING_AFTER)]).map((x) => x.channel), ['c'])
 })
 
 const NOW = Date.UTC(2026, 10, 20, 6)
@@ -248,4 +242,70 @@ Deno.test('resolveChannel: a video link goes through oEmbed to the channel\'s @h
   assertEquals(await resolveChannel('https://www.youtube.com/shorts/byIdVideo00', web), id)
   assertEquals(calls.length, 1) // author_url already names the channel id
   assertEquals(await resolveChannel('https://www.youtube.com/watch?v=missingVid0', web), null)
+})
+
+// ---- Pages (the hourly sweep) ----
+
+// Trimmed shapes of a channel's /videos page and a watch page: only the parts the parsers read, with what's around
+// them on the real pages (a script that goes on after the object, a string holding braces and quotes)
+const VIDEOS_PAGE = `<html><script>var ytInitialData = {"contents":{"tabs":[{"richGridRenderer":{"contents":[
+{"richItemRenderer":{"content":{"lockupViewModel":{"contentId":"newVideoAAA","contentType":"LOCKUP_CONTENT_TYPE_VIDEO","title":"a } \\" brace"}}}},
+{"richItemRenderer":{"content":{"lockupViewModel":{"contentId":"PLplaylist1","contentType":"LOCKUP_CONTENT_TYPE_PLAYLIST"}}}},
+{"richItemRenderer":{"content":{"lockupViewModel":{"contentId":"oldVideoBBB","contentType":"LOCKUP_CONTENT_TYPE_VIDEO"}}}},
+{"richItemRenderer":{"content":{"videoRenderer":{"videoId":"legacyCCCCC"}}}},
+{"richItemRenderer":{"content":{"lockupViewModel":{"contentId":"newVideoAAA","contentType":"LOCKUP_CONTENT_TYPE_VIDEO"}}}}
+]}}]}};var other = {"x":1};</script></html>`
+
+const watchPage = (over: Record<string, unknown> = {}) =>
+  `<script>var ytInitialPlayerResponse = ${JSON.stringify({
+    playabilityStatus: { status: 'OK' },
+    videoDetails: { videoId: 'newVideoAAA', channelId: 'UCw8pcmyPWGSik7bjJpeINlA', title: '"어제 급락했는데.." 월요일', shortDescription: 'ETF\n설명', ...over },
+    microformat: { playerMicroformatRenderer: { publishDate: '2026-12-25T00:13:24-08:00', uploadDate: '2026-12-25T00:13:24-08:00' } },
+  })};var meta = document.createElement('meta');</script>`
+
+Deno.test('embeddedJson: the object assigned in a script, by braces outside strings; null when absent or broken', () => {
+  assertEquals(embeddedJson('<script>var a = {"s":"} {","n":{"m":[1]}};var b = {};</script>', 'a'), { s: '} {', n: { m: [1] } })
+  assertEquals(embeddedJson('<script>var b = {}</script>', 'a'), null)
+  assertEquals(embeddedJson('<script>var a = {"cut":</script>', 'a'), null)
+})
+
+Deno.test('parseVideosPage: video ids newest first, playlists left out, the old layout too, no repeats; null without page data', () => {
+  assertEquals(parseVideosPage(VIDEOS_PAGE), ['newVideoAAA', 'oldVideoBBB', 'legacyCCCCC'])
+  assertEquals(parseVideosPage('<html>Before you continue to YouTube</html>'), null)
+  assertEquals(parseVideosPage('<script>var ytInitialData = {"contents":{}};</script>'), [])
+})
+
+Deno.test('parseWatchPage: id, channel, original title, description, exact upload time; null without the player data', () => {
+  assertEquals(parseWatchPage(watchPage()), {
+    video_id: 'newVideoAAA',
+    channel_id: 'UCw8pcmyPWGSik7bjJpeINlA',
+    title: '"어제 급락했는데.." 월요일',
+    description: 'ETF\n설명',
+    published_at: '2026-12-25T08:13:24.000Z',
+    upcoming: false,
+  })
+  assertEquals(parseWatchPage(watchPage({ isUpcoming: true }))?.upcoming, true)
+  assertEquals(parseWatchPage('<html>no player</html>'), null)
+})
+
+const fixture = (name: string) => {
+  try {
+    return Deno.readTextFileSync(new URL(`./fixtures/${name}`, import.meta.url))
+  } catch {
+    return null
+  }
+}
+const realVideos = fixture('yt_videos_UCw8pcmyPWGSik7bjJpeINlA.html')
+const realWatch = fixture('yt_watch_5C5M3n3H9fw.html')
+Deno.test({
+  name: 'parseVideosPage / parseWatchPage: the real pages (기릿의 주식노트, 2026-12-27)',
+  ignore: !realVideos || !realWatch, // gitignored fixtures (third-party data): save the two pages there to run this
+  fn: () => {
+    const ids = parseVideosPage(realVideos!)!
+    assertEquals(ids.length, 30)
+    assertEquals(ids[0], '5C5M3n3H9fw')
+    const w = parseWatchPage(realWatch!)!
+    assertEquals([w.video_id, w.channel_id, w.published_at, w.upcoming], ['5C5M3n3H9fw', 'UCw8pcmyPWGSik7bjJpeINlA', '2026-12-25T08:13:24.000Z', false])
+    assert(/\p{Script=Hangul}/u.test(w.title)) // the original title, not a translation
+  },
 })

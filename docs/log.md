@@ -419,7 +419,7 @@ What was done and why. Oldest first; new entries go at the bottom.
   channels at once; failed runs 8/day (12-16..18) → 23 on 12-22, with the window widening from ~15:00. Channels fall to
   hourly retries; nothing lost (a feed lists the last 15 uploads), new videos up to ~1 h late, hourly alerts.
 - A Seoul vs Mumbai test at 17:01 KST was inconclusive (the window had just closed; both ok).
-- **Decided:** cron sends `x-region: ap-northeast-2`, like the other ingest jobs.
+- **Decided:** cron sends `x-region: ap-northeast-2`, like the other ingest jobs. (It didn't stop the 503s: 12-27.)
 - Not a fault: the 17 pending transcripts are mostly `UCupvZG-5ko_eiXAupbDfxWw` (~30% of its videos never get one);
   `none` has been ~25% of videos a week since 11-30.
 
@@ -430,10 +430,25 @@ What was done and why. Oldest first; new entries go at the bottom.
 - Now: read the stored tickers (pages of 1,000), compare in code (`untracked`), delete only the ones that go
   (`in`, 200 at a time). Same safety check (`cleanupLooksRight`).
 
+## 2026-12-27 — YouTube: hourly /videos page sweep for channels the feed can't fetch
+- Seoul didn't help (12-23..26: 12–16 failed runs a day, all feed 503s, 12:00–17:00 KST). In that window ~30% of feed
+  polls fail all 3 tries (12-24: 125 of 374), and from a home connection too (12-27: 43–82% of single requests), so it's
+  YouTube's feed, not cloud IPs. Retries barely help (24 polls: 3 tries 50% failed, 6 tries 33%): a feed stays down for
+  minutes, per channel. The channel's `/videos` page answered every time: 110/110 from home, 99/99 from Supabase
+  (Seoul and Mumbai, temporary probe function), while the feed answered 60%.
+- **Decided:** feed every 5 min with no backoff and no alert; a channel with no successful fetch (feed or page) for an
+  hour is swept by the hourly `youtube-pages` job: its `/videos` page (newest 30 ids), then the watch page of each video
+  above the newest stored (≤ 5) for its exact time, original title and description. All or nothing per channel; a page
+  without videos fails (layout changed, or refused). A failed sweep alerts; the 18:00 report counts pages (~55 a day
+  at most for 11 channels over a 5-hour window). Migration 20261227000000 (`last_ok_at`, `youtube_save_poll(p_feed)`).
+- Not taken: the Data API (needs a Google key; the fallback if YouTube starts refusing the pages), Apify (paid, a
+  third-party scraper), the page on every poll (~1 GB a day, more likely noticed).
+- No `Accept-Language` header: with `en`, titles come back machine-translated. Live streams and Shorts aren't on
+  `/videos`: they wait for the feed.
+
 ## Open
-- youtube-ingest from Seoul (12-22): check 12-23 12:00–17:00 KST for feed 503s
-  (`ingest_runs`, `summary->>'ran_in'`). If they persist: count feed 503s as warnings, not failures, or poll less often
-  in that window.
+- youtube-pages (12-27): after a few days, check the report's page counts and the sweeps' failures. If YouTube starts
+  refusing the pages from cloud IPs: the Data API (`playlistItems.list` on the `UU…` uploads playlist, 1 unit a call).
 - Stage 2 of 12-15, after stage 1 has run a day with clean runs and no tool-call errors: recreate `telegram_feed`
   without `views` (drop + create), then drop `telegram_messages.views` / `edited` and `x_posts.views` / `likes` /
   `reposts` / `replies`. Not before: the mcp deployed until then selects `views` from the table directly.

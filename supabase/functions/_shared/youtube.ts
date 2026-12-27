@@ -5,11 +5,11 @@
 // ap-south-1), unlike YouTube's caption files, which refuse cloud IPs: transcripts come from Apify's
 // apihq/youtube-transcript-scraper (up to 50 videos a run, one record per video, a failed video not charged).
 //
-// Used by youtube-ingest (scheduled polling). Tables: supabase/migrations/20261120000000_youtube.sql.
+// Used by youtube-ingest (scheduled polling, the hourly page sweep). Tables: supabase/migrations/20261120000000_youtube.sql,
+// 20261227000000_youtube_pages.sql.
 
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { fetchRetry, readableError, runActor } from './net.ts'
-import { FAILING_AFTER } from './ops.ts'
 
 // A channel's first poll keeps only its newest videos; later polls keep everything newer than the oldest stored
 export const BACKFILL_VIDEOS = 5
@@ -94,11 +94,8 @@ export async function fetchFeed(channelId: string, fetcher: typeof fetch = fetch
   return parseFeed(xml)
 }
 
-// `errors`: the channel's failed polls in a row after this one (0 when it went well)
+// `errors`: the channel's failed feed polls in a row after this one (0 when it went well)
 export type PollResult = { channel: string; ok: boolean; new_videos: number; errors: number; error?: string }
-
-/** The failures worth an alert: channels that are now failing, not a first or second hiccup. */
-export const alertingFailures = (results: PollResult[]) => results.filter((r) => !r.ok && r.errors >= FAILING_AFTER)
 
 /**
  * Polls one channel's feed: stores its new videos (transcripts pending) and updates the channel's poll state. Shorts
@@ -132,6 +129,145 @@ export async function pollChannel(
       poll_errors: errors,
     }).eq('channel_id', channelId)
     return { channel: channelId, ok: false, new_videos: 0, errors, error: msg }
+  }
+}
+
+// ---- Pages: the hourly sweep of channels the feed couldn't fetch ----
+//
+// The feed answers 503 to a third of polls ~12:00–17:00 KST, from any IP, while the channel's /videos page answers
+// (log 2026-12-27). A channel with no successful fetch for UNRESOLVED_AFTER_MS is read from its /videos page (the newest
+// 30 uploads, ids only; no Shorts or live streams, which have their own tabs: those wait for the feed) and each new
+// video's watch page (exact upload time, original title, description). No Accept-Language header: with one, YouTube
+// serves machine-translated titles.
+
+// A channel with no successful fetch (feed or page) for this long is swept
+export const UNRESOLVED_AFTER_MS = 3600_000
+// Watch pages read per channel per sweep: the newest new videos (a channel uploads a few a day)
+export const WATCH_PER_CHANNEL = 5
+const PAGE_TIMEOUT_MS = 10_000
+const PAGE_HEADERS = { 'User-Agent': 'Mozilla/5.0 (compatible; kr-stock-mcp/1.0)' }
+
+/**
+ * The JSON object a YouTube page assigns to `name` in a script (`var ytInitialData = {…};`), or null when it isn't
+ * there. Matched by braces, outside strings, so whatever follows the object doesn't matter.
+ */
+export function embeddedJson(html: string, name: string): unknown | null {
+  const at = html.search(new RegExp(`\\b${name}\\s*=\\s*\\{`))
+  if (at < 0) return null
+  const start = html.indexOf('{', at)
+  let depth = 0, inString = false
+  for (let i = start; i < html.length; i++) {
+    const c = html[i]
+    if (inString) {
+      if (c === '\\') i++
+      else if (c === '"') inString = false
+    } else if (c === '"') inString = true
+    else if (c === '{') depth++
+    else if (c === '}' && --depth === 0) {
+      try {
+        return JSON.parse(html.slice(start, i + 1))
+      } catch {
+        return null
+      }
+    }
+  }
+  return null
+}
+
+/** The video ids on a channel's /videos page, newest first; null when the page has no ytInitialData (not the page). */
+export function parseVideosPage(html: string): string[] | null {
+  const data = embeddedJson(html, 'ytInitialData')
+  if (!data) return null
+  const ids: string[] = []
+  const walk = (o: unknown) => {
+    if (Array.isArray(o)) return o.forEach(walk)
+    if (!o || typeof o !== 'object') return
+    const r = o as Record<string, unknown>
+    const lockup = r.lockupViewModel as { contentId?: string; contentType?: string } | undefined
+    if (lockup?.contentType === 'LOCKUP_CONTENT_TYPE_VIDEO' && lockup.contentId) ids.push(lockup.contentId)
+    const legacy = r.videoRenderer as { videoId?: string } | undefined // the layout before lockups
+    if (legacy?.videoId) ids.push(legacy.videoId)
+    for (const v of Object.values(r)) walk(v)
+  }
+  walk(data)
+  return [...new Set(ids)].filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id))
+}
+
+export type WatchInfo = {
+  video_id: string
+  channel_id: string
+  title: string
+  description: string
+  published_at: string
+  upcoming: boolean // a scheduled premiere or live stream: not out yet
+}
+
+/** A watch page's video: from ytInitialPlayerResponse (videoDetails, microformat). Null when it isn't there. */
+export function parseWatchPage(html: string): WatchInfo | null {
+  // deno-lint-ignore no-explicit-any
+  const p = embeddedJson(html, 'ytInitialPlayerResponse') as any
+  const d = p?.videoDetails
+  const mf = p?.microformat?.playerMicroformatRenderer
+  const published = mf?.publishDate ?? mf?.uploadDate
+  if (!d?.videoId || !d?.channelId || !published || isNaN(Date.parse(published))) return null
+  return {
+    video_id: d.videoId,
+    channel_id: d.channelId,
+    title: d.title ?? '',
+    description: d.shortDescription ?? '',
+    published_at: new Date(published).toISOString(),
+    upcoming: !!d.isUpcoming,
+  }
+}
+
+async function fetchPage(url: string, what: string, fetcher: typeof fetch): Promise<string> {
+  const res = await fetchRetry(url, { headers: PAGE_HEADERS }, { attempts: 2, timeoutMs: PAGE_TIMEOUT_MS, retry5xx: true, label: what, fetcher })
+  if (!res.ok) {
+    await res.body?.cancel()
+    throw new Error(`${what}: HTTP ${res.status}`)
+  }
+  return await res.text()
+}
+
+// `pages`: YouTube pages fetched for this channel (its /videos page and the watch pages)
+export type SweepResult = { channel: string; ok: boolean; new_videos: number; pages: number; error?: string }
+
+/**
+ * Sweeps one channel: reads its /videos page, takes the videos above the newest one already stored (WATCH_PER_CHANNEL
+ * at most), reads each one's watch page, and stores them with youtube_save_poll (p_feed false: the feed's poll state
+ * is left as it is, last_ok_at is set). All or nothing: a page that fails stores nothing, and the channel is swept again
+ * next hour. A page without videos is a failure: YouTube changed the page or is refusing us (a channel with no regular
+ * uploads would show none too; none of ours).
+ */
+export async function sweepChannel(supabase: SupabaseClient, channelId: string, fetcher: typeof fetch = fetch): Promise<SweepResult> {
+  let pages = 0
+  try {
+    pages++
+    const ids = parseVideosPage(await fetchPage(`https://www.youtube.com/channel/${channelId}/videos`, `videos page ${channelId}`, fetcher))
+    if (!ids?.length) throw new Error(`videos page ${channelId}: ${ids ? 'no videos found' : 'no page data'} (page changed, or refused)`)
+    const { data: known, error: kErr } = await supabase.from('youtube_videos').select('video_id').in('video_id', ids)
+    if (kErr) throw new Error(`stored videos: ${kErr.message}`)
+    const have = new Set((known ?? []).map((r) => r.video_id as string))
+    const firstKnown = ids.findIndex((id) => have.has(id))
+    const fresh = (firstKnown < 0 ? ids : ids.slice(0, firstKnown)).slice(0, WATCH_PER_CHANNEL)
+    const entries: Omit<FeedEntry, 'short'>[] = []
+    for (const id of fresh) {
+      pages++
+      const info = parseWatchPage(await fetchPage(`https://www.youtube.com/watch?v=${id}`, `watch page ${id}`, fetcher))
+      if (!info) throw new Error(`watch page ${id}: no video data (page changed, or refused)`)
+      if (info.channel_id !== channelId || info.upcoming) continue
+      entries.push({ video_id: info.video_id, title: info.title, description: info.description, published_at: info.published_at })
+    }
+    const { data: stored, error } = await supabase.rpc('youtube_save_poll', {
+      p_channel: channelId,
+      p_entries: entries,
+      p_first: BACKFILL_VIDEOS,
+      p_feed: false,
+    })
+    if (error) throw new Error(`save videos: ${error.message}`)
+    return { channel: channelId, ok: true, new_videos: (stored as number | null) ?? 0, pages }
+  } catch (e) {
+    return { channel: channelId, ok: false, new_videos: 0, pages, error: readableError((e as Error).message) }
   }
 }
 

@@ -10,7 +10,8 @@ export type Run = {
   ok: boolean | null // null: still running (or stopped and not yet marked; ops.ts sweepKilled marks it within minutes)
   // the function's answer: kis-ingest { date, rows, as_of } | { date, skipped }; krx-ingest { results };
   // telegram-ingest { polled, new_posts, gate?: { gated, noise, failed, left, tokens: { input, output } } | { error } };
-  // market-ingest-us { stored, ... }; youtube-ingest { new_videos, transcripts: { fetched, waiting, none, failed, left } }
+  // market-ingest-us { stored, ... }; youtube-ingest { polled, feed_failed, new_videos, transcripts: { fetched, waiting,
+  // none, failed, left } }; youtube-pages { unresolved, swept, resolved, pages, new_videos }
   // deno-lint-ignore no-explicit-any
   summary: any
   error: string | null
@@ -64,6 +65,7 @@ export function expectedRuns(dow: number): Record<string, number> {
     'telegram-ingest': 288, // */5 * * * *
     'x-ingest': 288, // 4-59/5 * * * *
     'youtube-ingest': 288, // 2-57/5 * * * *
+    'youtube-pages': 24, // 0 * * * *
   }
 }
 // Below this share of its scheduled runs succeeding, a job is flagged (⚠️; ❌ below half)
@@ -162,6 +164,29 @@ export function youtubeReport(runs: Run[], pending?: { count: number; oldest: st
   ].filter(Boolean)
   return `${problems.length ? '⚠️' : '✅'} YouTube: ${count(good.length, 'poll', 'polls')}, ${count(videos, 'new video', 'new videos')}, ` +
     `${count(fetched, 'transcript', 'transcripts')} fetched${waiting}${problems.length ? `; ${problems.join(', ')}` : ''}`
+}
+
+/**
+ * youtube-pages (the hourly sweep of channels the feed couldn't fetch for an hour) over the window: YouTube pages
+ * fetched, channel sweeps, new videos found; and how many feed polls failed (youtube-ingest). Each channel is swept at
+ * most once an hour, so the pages stay under ~6 × channels × the hours the feed was failing (~12:00–17:00 KST on most
+ * days, log 2026-12-27). ⚠️ with failed sweeps (they alert, and are in the failed-runs list); ❌ when it didn't run.
+ */
+export function youtubePagesReport(runs: Run[]): string {
+  const all = runs.filter((r) => r.job === 'youtube-pages')
+  const feedRuns = runs.filter((r) => r.job === 'youtube-ingest' && r.ok)
+  const sum = (rs: Run[], f: (r: Run) => unknown) => rs.reduce((s, r) => s + (Number(f(r)) || 0), 0)
+  const polls = sum(feedRuns, (r) => r.summary?.polled)
+  const feedFailed = sum(feedRuns, (r) => r.summary?.feed_failed)
+  const feed = polls ? ` (feed: ${n(feedFailed)} of ${count(polls, 'poll', 'polls')} failed)` : ''
+  if (!all.length) return `❌ YouTube pages: youtube-pages didn't run${feed}`
+  const failedRuns = all.filter((r) => r.ok === false).length
+  // A failed sweep fetched pages too, and may have resolved other channels: every run counts
+  const pages = sum(all, (r) => r.summary?.pages)
+  const sweeps = sum(all, (r) => r.summary?.swept)
+  const videos = sum(all, (r) => r.summary?.new_videos)
+  return `${failedRuns ? '⚠️' : '✅'} YouTube pages: ${count(pages, 'page', 'pages')} for ${count(sweeps, 'channel sweep', 'channel sweeps')}, ` +
+    `${count(videos, 'new video', 'new videos')}${failedRuns ? `; ${count(failedRuns, 'failed sweep', 'failed sweeps')}` : ''}${feed}`
 }
 
 /**
@@ -334,6 +359,7 @@ export function buildReport({ end, runs, pendingKrxDays, krxLatest, channelError
   if (xGate) lines.push(xGate)
 
   lines.push(youtubeReport(runs, youtubePending, end, newest.youtube))
+  lines.push(youtubePagesReport(runs))
 
   const marketLine = marketReport(runs, dow, end, newest.usQuote)
   if (marketLine) lines.push(marketLine)

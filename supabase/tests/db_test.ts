@@ -1011,7 +1011,7 @@ Deno.test('eventsAt: an event is offered only to posts inside its window', async
 
 // ---- YouTube: polling (RSS) and transcripts (fake feed, fake actor) ----
 
-import { type ActorRecord, pollChannel, transcriptBatch } from '../functions/_shared/youtube.ts'
+import { type ActorRecord, pollChannel, sweepChannel, transcriptBatch } from '../functions/_shared/youtube.ts'
 
 const YT_CHANNEL = 'UCtesttesttesttesttest12' // 24 characters: UC + 22
 const ytEntry = (id: string, at: string, short = false) => `<entry><yt:videoId>${id}</yt:videoId><title>video ${id}</title>
@@ -1081,6 +1081,65 @@ Deno.test('pollChannel: the first poll stores the newest 5 (no Shorts), later po
     assertEquals([r5.ok, r5.errors], [true, 0])
     const { data: ch3 } = await db.from('youtube_channels').select('poll_errors, last_error').eq('channel_id', YT_CHANNEL).single()
     assertEquals([ch3!.poll_errors, ch3!.last_error], [0, null])
+  })
+})
+
+// A fake YouTube for the page sweep: the channel's /videos page lists `ids`; watch pages from `watch` (missing: 404)
+function ytPages(ids: string[], watch: Record<string, { at: string; channel?: string; upcoming?: boolean } | 'fail'>) {
+  return ((input: string | URL | Request) => {
+    const url = String(input instanceof Request ? input.url : input)
+    if (url.includes('/videos')) {
+      const items = ids.map((id) => ({ richItemRenderer: { content: { lockupViewModel: { contentId: id, contentType: 'LOCKUP_CONTENT_TYPE_VIDEO' } } } }))
+      return Promise.resolve(new Response(`<script>var ytInitialData = ${JSON.stringify({ contents: items })};</script>`))
+    }
+    const id = new globalThis.URL(url).searchParams.get('v')!
+    const w = watch[id]
+    if (w === 'fail') return Promise.resolve(new Response('busy', { status: 500 }))
+    if (!w) return Promise.resolve(new Response('no', { status: 404 }))
+    const player = {
+      videoDetails: { videoId: id, channelId: w.channel ?? YT_CHANNEL, title: `page ${id}`, shortDescription: `about ${id}`, isUpcoming: w.upcoming },
+      microformat: { playerMicroformatRenderer: { publishDate: w.at } },
+    }
+    return Promise.resolve(new Response(`<script>var ytInitialPlayerResponse = ${JSON.stringify(player)};var meta = 1;</script>`))
+  }) as unknown as typeof fetch
+}
+
+Deno.test('sweepChannel: new videos above the newest stored, with exact times; the feed\'s poll state is left as it is', async () => {
+  await withYtChannel(async () => {
+    const seven = [1, 2, 3, 4, 5, 6, 7].map((n) => ytEntry(ytId(n), hoursAgo(10 - n)))
+    await pollChannel(db, YT_CHANNEL, ytFeed(seven)) // stores 7..3
+    const { data: ok1 } = await db.from('youtube_channels').select('last_ok_at').eq('channel_id', YT_CHANNEL).single()
+    assert(ok1!.last_ok_at) // a feed poll sets it
+    await pollChannel(db, YT_CHANNEL, (() => Promise.resolve(new Response('busy', { status: 503 }))) as unknown as typeof fetch, 0)
+
+    // the page: 11 (upcoming), 10, 12 (another channel's), 9, then 7 (stored): 8 below it is never looked at
+    const page = [11, 10, 12, 9, 7, 8, 6].map(ytId)
+    const r = await sweepChannel(db, YT_CHANNEL, ytPages(page, {
+      [ytId(11)]: { at: hoursAgo(-2), upcoming: true },
+      [ytId(10)]: { at: hoursAgo(0.5) },
+      [ytId(12)]: { at: hoursAgo(0.7), channel: 'UCotherotherotherother12' },
+      [ytId(9)]: { at: hoursAgo(1) },
+    }))
+    assertEquals([r.ok, r.new_videos, r.pages, r.error], [true, 2, 5, undefined]) // the /videos page + 4 watch pages
+    const v = await ytVideos()
+    assertEquals(v.slice(0, 2).map((x) => [x.video_id, x.title, x.description, x.transcript_status]), [
+      [ytId(10), `page ${ytId(10)}`, `about ${ytId(10)}`, 'pending'],
+      [ytId(9), `page ${ytId(9)}`, `about ${ytId(9)}`, 'pending'],
+    ])
+    const { data: ch } = await db.from('youtube_channels').select('poll_errors, last_error, last_ok_at').eq('channel_id', YT_CHANNEL).single()
+    assertEquals([ch!.poll_errors, !!ch!.last_error], [1, true]) // the feed's failure still counted
+    assert(Date.parse(ch!.last_ok_at) > Date.parse(ok1!.last_ok_at))
+
+    // a watch page that fails: nothing stored, last_ok_at unchanged (swept again next hour)
+    const r2 = await sweepChannel(db, YT_CHANNEL, ytPages([ytId(14), ytId(13), ytId(10)], { [ytId(14)]: { at: hoursAgo(0.1) }, [ytId(13)]: 'fail' }))
+    assertEquals([r2.ok, r2.new_videos, r2.error], [false, 0, `watch page ${ytId(13)}: HTTP 500`])
+    assertEquals((await ytVideos()).length, 7)
+    const { data: ch2 } = await db.from('youtube_channels').select('last_ok_at').eq('channel_id', YT_CHANNEL).single()
+    assertEquals(ch2!.last_ok_at, ch!.last_ok_at)
+
+    // a page without videos (changed, or a consent / bot check page) is a failure
+    const r3 = await sweepChannel(db, YT_CHANNEL, (() => Promise.resolve(new Response('<html>Before you continue</html>'))) as unknown as typeof fetch)
+    assertEquals([r3.ok, r3.error], [false, `videos page ${YT_CHANNEL}: no page data (page changed, or refused)`])
   })
 })
 

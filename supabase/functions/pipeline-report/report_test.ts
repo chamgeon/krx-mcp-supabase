@@ -3,7 +3,7 @@
 
 import { assert, assertEquals, assertStringIncludes } from 'jsr:@std/assert@1.0.19'
 import {
-  buildReport, errorKind, expectedRuns, gateReport, KIS_SNAPSHOTS, marketReport, reportWindowEnd, type Run, scheduleReport, xReport, youtubeReport,
+  buildReport, errorKind, expectedRuns, gateReport, KIS_SNAPSHOTS, marketReport, reportWindowEnd, type Run, scheduleReport, xReport, youtubePagesReport, youtubeReport,
 } from './report.ts'
 
 const END = new Date('2026-11-17T09:00:00Z') // Tue 18:00 KST
@@ -47,6 +47,7 @@ const fullDay: Run[] = [
   ...every('telegram-ingest', '2026-11-16T09:00:00Z', 5, 288, (i) => ({ new_posts: i === 0 ? 3 : i === 1 ? 2 : 0 })),
   ...every('x-ingest', '2026-11-16T09:04:00Z', 5, 288, (i) => ({ accounts: 5, new_posts: i === 0 ? 4 : 0 })),
   ...every('youtube-ingest', '2026-11-16T09:02:00Z', 5, 288, (i) => yt(i < 1 ? 2 : 0, { fetched: i < 2 ? 1 : 0 }).summary),
+  ...every('youtube-pages', '2026-11-16T09:00:00Z', 60, 24, () => ({ unresolved: 0, swept: 0, resolved: 0, pages: 0, new_videos: 0 })),
   ...every('market-ingest-live', '2026-11-16T09:01:00Z', 5, 96), ...every('market-ingest-live', '2026-11-17T00:01:00Z', 5, 108),
   ...every('market-ingest-bonds', '2026-11-16T09:30:00Z', 60, 1),
   ...every('market-ingest-us', '2026-11-16T09:03:00Z', 5, 192, () => ({ stored: 651 })),
@@ -79,8 +80,9 @@ Deno.test('a healthy trading day', () => {
     '✅ Telegram: 288 polls, 5 new posts, newest 11-17 17:40',
     '✅ X: 288 polls, 4 new posts from 5 accounts, newest 11-17 15:10',
     '✅ YouTube: 288 polls, 2 new videos, 2 transcripts fetched',
+    '✅ YouTube pages: 0 pages for 0 channel sweeps, 0 new videos',
     '✅ Markets: KR 204 runs, last 17:56; KR bonds 18:30; US 204 runs, last 17:58, 651 stocks; gold/silver/BTC 144 runs, last 17:57',
-    '✅ Schedule: 1,424 of 1,424 scheduled runs ok',
+    '✅ Schedule: 1,448 of 1,448 scheduled runs ok',
     '✅ No failed runs since yesterday 18:00',
   ].join('\n'))
 })
@@ -184,6 +186,20 @@ Deno.test('YouTube: videos waiting now, given up or failed, a job that never ran
   assertEquals(youtubeReport([yt(0, { failed: 2 })]), '⚠️ YouTube: 1 poll, 0 new videos, 0 transcripts fetched; 2 failed')
   assertEquals(youtubeReport([], { count: 0, oldest: null }), "❌ YouTube: youtube-ingest didn't run")
   assertEquals(youtubeReport([yt(0, {}, false), yt(0, {}, false)]), '❌ YouTube: no successful run (2 failed runs)')
+})
+
+Deno.test('YouTube pages: pages, sweeps and videos from every sweep, failed ones flagged; the feed polls that failed', () => {
+  const page = (pages: number, swept: number, videos: number, ok = true): Run => ({
+    job: 'youtube-pages', started_at: at('14:00'), ok, error: ok ? null : 'x', summary: { swept, resolved: ok ? swept : swept - 1, pages, new_videos: videos },
+  })
+  const feed = (polled: number, failed: number): Run => ({ job: 'youtube-ingest', started_at: at('14:02'), ok: true, error: null, summary: { polled, feed_failed: failed, new_videos: 0 } })
+  const runs = [page(0, 0, 0), page(12, 9, 2), page(14, 10, 1), feed(11, 4), feed(11, 0)]
+  assertEquals(youtubePagesReport(runs), '✅ YouTube pages: 26 pages for 19 channel sweeps, 3 new videos (feed: 4 of 22 polls failed)')
+  assertEquals(
+    youtubePagesReport([page(3, 2, 0, false), page(1, 1, 1)]),
+    '⚠️ YouTube pages: 4 pages for 3 channel sweeps, 1 new video; 1 failed sweep',
+  )
+  assertEquals(youtubePagesReport([feed(11, 1)]), "❌ YouTube pages: youtube-pages didn't run (feed: 1 of 11 polls failed)")
 })
 
 Deno.test('markets: a set with only failed runs is flagged, the others listed as ok', () => {

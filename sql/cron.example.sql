@@ -21,6 +21,9 @@
 --   youtube-ingest  every 5 min (2 min after telegram-ingest), daily
 --               new uploads from every collected YouTube channel (its RSS feed), then the transcripts that are
 --               due (Apify; needs the APIFY_API_KEY secret).
+--   youtube-pages  hourly, on the hour, daily  (youtube-ingest?mode=pages)
+--               channels with no successful fetch for an hour (the feed answers 503 ~12:00–17:00 KST), from their
+--               /videos page and each new video's watch page. Its failures are what alert for YouTube polling.
 --   x-ingest  every 5 min (4 min after telegram-ingest), daily
 --               new posts from every collected X account, one Apify run for all of them (needs APIFY_API_KEY).
 --   market-ingest  ?set=live  every 5 min (1 min after kis-ingest), 09:01–01:56 KST  (00–16 UTC)  Mon–Fri
@@ -144,7 +147,20 @@ select cron.schedule(
   $$
   select net.http_post(
     url := 'https://<PROJECT_REF>.supabase.co/functions/v1/youtube-ingest',
-    -- x-region: from Mumbai the RSS feeds answer 503 every day ~12:00–17:00 KST (log 2026-12-22)
+    -- x-region: Seoul, like the other ingest jobs (the feed's afternoon 503s come from any region: log 2026-12-27)
+    headers := jsonb_build_object('Content-Type', 'application/json', 'x-region', 'ap-northeast-2', 'x-ingest-secret', '<INGEST_SECRET>'),
+    body := '{}'::jsonb,
+    timeout_milliseconds := 150000
+  );
+  $$
+);
+
+select cron.schedule(
+  'youtube-pages',
+  '0 * * * *',
+  $$
+  select net.http_post(
+    url := 'https://<PROJECT_REF>.supabase.co/functions/v1/youtube-ingest?mode=pages',
     headers := jsonb_build_object('Content-Type', 'application/json', 'x-region', 'ap-northeast-2', 'x-ingest-secret', '<INGEST_SECRET>'),
     body := '{}'::jsonb,
     timeout_milliseconds := 150000
@@ -241,6 +257,7 @@ select cron.schedule(
 --               select cron.unschedule('krx-ingest-morning');
 --               select cron.unschedule('telegram-ingest');
 --               select cron.unschedule('youtube-ingest');
+--               select cron.unschedule('youtube-pages');
 --               select cron.unschedule('x-ingest');
 --               select cron.unschedule('pipeline-report');
 --               select cron.unschedule('market-ingest-live');
