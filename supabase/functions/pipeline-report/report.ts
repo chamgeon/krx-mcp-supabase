@@ -110,7 +110,7 @@ export function scheduleReport(runs: Run[], end: Date, dow: number): string {
 
 /**
  * x-ingest over the window: polls, new posts, accounts, and when the newest stored post was written. An ok run with
- * an empty answer looks like a quiet hour, so a whole day without a new post is flagged (the actor may be broken).
+ * an empty answer looks like a quiet hour, so a whole day without a new post is flagged (the source may be broken).
  */
 export function xReport(runs: Run[], end: Date, newest?: string | null): string {
   const all = runs.filter((r) => r.job === 'x-ingest')
@@ -120,11 +120,11 @@ export function xReport(runs: Run[], end: Date, newest?: string | null): string 
   const posts = good.reduce((s, r) => s + (Number(r.summary?.new_posts) || 0), 0)
   const accounts = Number(good[good.length - 1].summary?.accounts) || 0
   const quiet = ago(end, newest) > X_QUIET_MS
-  // An account whose answer hit the cap may have lost the oldest posts of a long gap (_shared/x.ts POLL_PER_ACCOUNT)
-  const capped = [...new Set(good.flatMap((r) => (Array.isArray(r.summary?.capped) ? r.summary.capped : [])))].sort()
+  // A poll that hit the cap may have lost the oldest posts of a long gap (_shared/x.ts POLL_LIMIT)
+  const capped = good.some((r) => r.summary?.capped)
   const problems = [
-    quiet ? `none in ${X_QUIET_MS / H} h: is the actor returning posts?` : '',
-    capped.length ? `${capped.join(', ')} hit the per-run cap: older posts in the gap may be missing` : '',
+    quiet ? `none in ${X_QUIET_MS / H} h: is Xquik returning posts?` : '',
+    capped ? 'a poll hit its cap: older posts in the gap may be missing' : '',
   ].filter(Boolean)
   return `${problems.length ? '⚠️' : '✅'} X: ${count(good.length, 'poll', 'polls')}, ${count(posts, 'new post', 'new posts')} from ` +
     `${count(accounts, 'account', 'accounts')}${newest ? `, newest ${kstTime(new Date(newest))}` : ''}` +

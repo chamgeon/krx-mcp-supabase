@@ -96,7 +96,7 @@ to hold up).
 - **YouTube:** channels' new uploads from their RSS feeds, transcripts through Apify (`youtube-ingest`, every 5 min;
   a new channel's newest 5 videos, then every upload). Tools: add, follow, list channels, list videos with a
   transcript, read a transcript in parts or by query. Transcripts are not gated yet.
-- **X:** accounts' posts through Apify (`x-ingest`, every 5 min, one run for all accounts; a new account's latest 20
+- **X:** accounts' posts through Xquik (`x-ingest`, every 5 min, one search for all accounts; a new account's latest 20
   posts, reposts left out), with the bio and followers. Gated like Telegram posts (same prompt, name check and
   events). Tools: add, follow, list accounts, feed with tags and filters.
 - Details and numbers: log 2026-11-20.

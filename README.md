@@ -279,10 +279,17 @@ select channel_id, title, last_ok_at, poll_errors, last_error from youtube_chann
 
 #### X (Twitter) posts
 
-`x-ingest` collects posts from X accounts through the Apify actor `xquik/x-tweet-scraper` (same `APIFY_API_KEY`):
-~$0.15 per 1,000 posts plus ~$0.00007 a run, one run every 5 minutes for all accounts (~$0.55 a month, then the
-posts). A new account gets its latest 20 posts once; after that each run asks for posts since the last poll.
-Reposts are left out in the actor (not paid for); posts, quotes and the author's replies are kept, with image URLs.
+`x-ingest` collects posts from X accounts through [Xquik](https://xquik.com)'s search API (unofficial; its Apify actor
+no longer works on Apify's free plan). Prepaid: a one-time $10 top-up is 66,666 credits, 1 credit per post returned
+(~1,400 a month for 5 accounts, ~$0.20); empty searches are free. Create an API key, then:
+
+```bash
+supabase secrets set XQ_API_KEY=<Xquik API key>
+```
+
+One search every 5 minutes covers all accounts. A new account gets its latest 20 posts once; after that each search asks
+for posts after the newest one already returned. A day without any post sends a Telegram alert.
+Reposts are left out in the search (not paid for); posts, quotes and the author's replies are kept, with image URLs.
 The gate (as for Telegram, with `ANTHROPIC_API_KEY`) labels each new post market or noise and tags its stocks and
 events, reading it with the post it quotes; an event added to `telegram_events` applies to X posts too.
 Accounts are added with the `add_x_account` tool, or by hand (the next run backfills them):

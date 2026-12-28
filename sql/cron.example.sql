@@ -25,7 +25,7 @@
 --               channels with no successful fetch for an hour (the feed answers 503 ~12:00–17:00 KST), from their
 --               /videos page. Its failures are what alert for YouTube polling.
 --   x-ingest  every 5 min (4 min after telegram-ingest), daily
---               new posts from every collected X account, one Apify run for all of them (needs APIFY_API_KEY).
+--               new posts from every collected X account, one search for all of them (needs XQ_API_KEY).
 --   market-ingest  ?set=live  every 5 min (1 min after kis-ingest), 09:01–01:56 KST  (00–16 UTC)  Mon–Fri
 --               KRW/USD (the Seoul FX session runs 09:00–02:00 KST), plus KOSPI / KOSDAQ during 09:00–15:40 KST,
 --               into market_quotes (one row per symbol, overwritten).

@@ -8,7 +8,7 @@ import { accountName, backfillAccount, xquikPosts } from '../_shared/x.ts'
 import { normTicker } from '../_shared/gate.ts'
 import { step } from './timing.ts'
 
-// Cap on collected accounts: all share one actor run per poll, so the cost is in their posts (~$0.15 per 1,000);
+// Cap on collected accounts: all share one search per poll, so the cost is in their posts (~$0.15 per 1,000);
 // the cap keeps adding accounts from running up the bill
 const MAX_X_ACCOUNTS = 20
 // get_x_feed's answer, as sent, stays under this (SIZE-2: no response > 64 KB); posts that don't fit are left out
@@ -149,14 +149,14 @@ export function registerXTools(server: McpServer, supabase: SupabaseClient, user
 
   // Makes sure an account is collected: a new one is saved and its latest posts fetched now (a few seconds); one
   // with no posts is refused (missing, protected, or reposts only) and not kept. An inactive one is checked the same
-  // way (one Apify call, as for a new account) and reactivated only if it has posts, so a dead account stays off.
+  // way (one search, as for a new account) and reactivated only if it has posts, so a dead account stays off.
   async function ensureAccount(input: string): Promise<{ ok: true; name: string; status: string; posts?: number } | { ok: false; error: string }> {
     const name = accountName(input)
     if (!name) return { ok: false, error: `not an X handle: ${input}` }
     const { data: existing } = await step('x_account', supabase.from('x_accounts').select('username, active').eq('username', name))
     if (existing?.[0]?.active) return { ok: true, name, status: 'already collected' }
-    const key = Deno.env.get('APIFY_API_KEY')
-    if (!key) return { ok: false, error: 'X collection is not set up on this deployment (no APIFY_API_KEY)' }
+    const key = Deno.env.get('XQ_API_KEY')
+    if (!key) return { ok: false, error: 'X collection is not set up on this deployment (no XQ_API_KEY)' }
     if (existing?.length) {
       const r = await step('x_backfill', backfillAccount(supabase, xquikPosts(key), name))
       if (!r.ok || r.posts === 0) {

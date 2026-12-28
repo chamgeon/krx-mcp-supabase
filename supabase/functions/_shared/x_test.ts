@@ -1,8 +1,8 @@
-// Unit tests for X handles and the actor's records → rows. No network.
+// Unit tests for X handles, the search and its posts → rows. No network.
 // Run from the repo root: deno task test
 
-import { assert, assertEquals } from 'jsr:@std/assert@1.0.19'
-import { accountName, authorProfile, cappedAccounts, toRow, type XItem } from './x.ts'
+import { assert, assertEquals, assertRejects } from 'jsr:@std/assert@1.0.19'
+import { accountName, authorProfile, toRow, type XItem, xquikPosts } from './x.ts'
 
 Deno.test('accountName normalizes the ways people paste an account', () => {
   for (const s of ['@CharlieBilello', 'charliebilello', 'x.com/charliebilello', 'https://twitter.com/charliebilello/status/1', 'https://www.x.com/@charliebilello']) {
@@ -27,7 +27,7 @@ const post = (over: Partial<XItem> = {}): XItem => ({
 })
 
 Deno.test('toRow: a post becomes a row: time, text without its trailing media link, images, links, no counts', () => {
-  // The actor's records carry engagement counts; they aren't kept (log 2026-12-15)
+  // The posts carry engagement counts; they aren't kept (log 2026-12-15)
   const r = toRow({ ...post(), viewCount: 15004, likeCount: 80, retweetCount: 12, replyCount: 20 } as XItem)!
   assertEquals([r.id, r.username, r.ts], ['2123635272340689146', 'charliebilello', '2026-11-20T04:31:18.000Z'])
   assertEquals(r.text, 'US IPO issuance has surged to $261 billion in 2026.')
@@ -43,7 +43,7 @@ Deno.test('toRow: retweets and records without an id, time or author are dropped
   assertEquals(toRow(post({ createdAt: 'not a date' })), null)
   assertEquals(toRow(post({ author: null })), null)
   assertEquals(toRow(post({ text: 'cut…', noteTweet: { text: 'the whole long post' } }))!.text, 'the whole long post')
-  const q = toRow(post({ isReply: true, quoted_tweet: { id: '1', text: ' Silver tripled ' }, quotedTweetPermalink: 'https://x.com/charliebilello/status/1' }))!
+  const q = toRow(post({ isReply: true, quoted_tweet: { id: '1', text: ' Silver tripled ' }, quotedTweetPermalink: { expandedUrl: 'https://x.com/charliebilello/status/1' } }))!
   assertEquals([q.is_reply, q.quoted_text, q.quoted_url], [true, 'Silver tripled', 'https://x.com/charliebilello/status/1'])
 })
 
@@ -75,9 +75,43 @@ Deno.test('authorProfile: id, name, bio, followers, verified; only the fields pr
   assertEquals(authorProfile({ username: 'x', description: '', verified: false }), { description: null, verified: false })
 })
 
-Deno.test('cappedAccounts: the accounts whose answer reached the cap, counted by author', () => {
-  const by = (u: string, n: number) => Array.from({ length: n }, (_, i) => ({ id: `${u}${i}`, author: { username: u } }))
-  const items = [...by('Busy', 3), ...by('quiet', 1)] // the actor keeps the author's own spelling
-  assertEquals(cappedAccounts(items, ['busy', 'quiet', 'silent'], 3), ['busy'])
-  assertEquals(cappedAccounts(items, ['busy', 'quiet'], 4), [])
+// A fake search: answers the pages in order and keeps the requests
+function fakeSearch(...pages: unknown[]) {
+  const asked: { url: URL; key: string | null }[] = []
+  const fetcher = ((url: string, init: RequestInit) => {
+    asked.push({ url: new URL(url), key: new Headers(init.headers).get('x-api-key') })
+    const p = pages[asked.length - 1]
+    return Promise.resolve(p instanceof Response ? p : Response.json(p))
+  }) as unknown as typeof fetch
+  return { asked, source: xquikPosts('key', fetcher) }
+}
+const REQ = { handles: ['a', 'b'], limit: 300, sinceTime: new Date('2026-12-28T00:00:00.900Z') }
+
+Deno.test('xquikPosts: one search for all handles, no retweets, from a time; follows the pages, also an empty one', async () => {
+  const { asked, source } = fakeSearch(
+    { tweets: [{ id: '3' }], has_next_page: true, next_cursor: 'c1' },
+    { tweets: [], has_next_page: true, next_cursor: 'c2' },
+    { tweets: [{ id: '2' }], has_next_page: false, next_cursor: '' },
+  )
+  assertEquals((await source(REQ)).map((t) => t.id), ['3', '2'])
+  assertEquals(asked.map((a) => a.url.searchParams.get('cursor')), [null, 'c1', 'c2'])
+  for (const a of asked) {
+    assertEquals([a.key, a.url.searchParams.get('q'), a.url.searchParams.get('queryType'), a.url.searchParams.get('limit')],
+      ['key', '(from:a OR from:b) -filter:retweets since_time:1798416000', 'Latest', '300'])
+  }
+})
+
+Deno.test('xquikPosts: stops at the limit; without a time there is none in the query', async () => {
+  const { asked, source } = fakeSearch({ tweets: [{ id: '3' }, { id: '2' }], has_next_page: true, next_cursor: 'c1' })
+  assertEquals((await source({ handles: ['a'], limit: 2 })).length, 2)
+  assertEquals([asked.length, asked[0].url.searchParams.get('q')], [1, '(from:a) -filter:retweets'])
+})
+
+Deno.test('xquikPosts: a failed page fails the search; out of credits says so; odd answers and a stuck cursor throw', async () => {
+  const first = { tweets: [{ id: '3' }], has_next_page: true, next_cursor: 'c1' }
+  await assertRejects(() => fakeSearch(first, new Response('busy', { status: 503 })).source(REQ), Error, 'xquik: HTTP 503: busy')
+  await assertRejects(() => fakeSearch(new Response('{}', { status: 402 })).source(REQ), Error, 'out of credits')
+  await assertRejects(() => fakeSearch(new Response('<html>')).source(REQ), Error, 'not JSON')
+  await assertRejects(() => fakeSearch({ error: 'x' }).source(REQ), Error, 'no list of posts')
+  await assertRejects(() => fakeSearch(first, first).source(REQ), Error, 'no new cursor')
 })

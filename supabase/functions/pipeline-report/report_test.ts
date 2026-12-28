@@ -105,12 +105,12 @@ Deno.test('X: polls, posts, accounts; a day without a new post is flagged; a job
   assertEquals(xReport(xs, END, '2026-11-17T06:10:00Z'), '✅ X: 3 polls, 0 new posts from 5 accounts, newest 11-17 15:10')
   assertEquals(
     xReport(xs, END, '2026-11-15T06:10:00Z'),
-    '⚠️ X: 3 polls, 0 new posts from 5 accounts, newest 11-15 15:10 (none in 24 h: is the actor returning posts?)',
+    '⚠️ X: 3 polls, 0 new posts from 5 accounts, newest 11-15 15:10 (none in 24 h: is Xquik returning posts?)',
   )
-  const capped = [...xs, { ...xs[0], summary: { accounts: 5, new_posts: 100, capped: ['bespokeinvest'] } }]
+  const capped = [...xs, { ...xs[0], summary: { accounts: 5, new_posts: 100, capped: true } }]
   assertEquals(
     xReport(capped, END, '2026-11-17T06:10:00Z'),
-    '⚠️ X: 4 polls, 100 new posts from 5 accounts, newest 11-17 15:10 (bespokeinvest hit the per-run cap: older posts in the gap may be missing)',
+    '⚠️ X: 4 polls, 100 new posts from 5 accounts, newest 11-17 15:10 (a poll hit its cap: older posts in the gap may be missing)',
   )
   assertEquals(xReport([], END), "❌ X: x-ingest didn't run")
   assertEquals(xReport(xs.map((r) => ({ ...r, ok: false })), END), '❌ X: no successful run (3 failed runs)')

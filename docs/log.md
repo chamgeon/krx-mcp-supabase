@@ -461,7 +461,20 @@ What was done and why. Oldest first; new entries go at the bottom.
 - `_shared/youtube.ts` split: only `embeddedJson` was shared. Collection is in `youtube-ingest/` (`feed.ts`, `pages.ts`,
   `transcripts.ts`), finding a channel and reading transcripts in `mcp/youtube.ts`.
 
+## 2026-12-28 — X: Xquik's API directly instead of its Apify actor
+- No posts from 12-24 02:11 KST: the actor `xquik/x-tweet-scraper` went paid-plan only on 12-23 and answers the free plan
+  with an empty list, so every run looked ok. Only the 18:00 report's quiet line could show it.
+- **Decided:** Xquik's own search API (`XQ_API_KEY`), $10 prepaid, $0.00015 per post, empty searches free. Compared for
+  12-20..12-23: the same 117 posts as stored, all fields equal. Not taken: Apify Starter ($19 a month), X's API (~$7 a
+  month, the fallback), other actors (rate limited, crashed, or only an account's latest ~5 posts).
+- No 10-minute overlap: a poll asks from the second after the newest post returned (not from the poll's time, so a post
+  the search shows late is still found). Edits after the first fetch are no longer picked up.
+- The cap is 300 posts a poll for all accounts together (was 100 each).
+- A day without a post from any account alerts, once a day (longest quiet stretch before: 16 h).
+- `quoted_url` held the link's JSON object instead of the URL, for all 89 quotes stored so far; fixed for new posts.
+
 ## Open
+- X: the 89 old `quoted_url` values are still JSON (12-28).
 - YouTube channels are polled one after another, none started after 25 s (11 took ~16 s on 12-28, two feeds failing):
   near 50 channels a run won't reach them all.
 - youtube-pages (12-27): after a few days, check the report's page counts and the sweeps' failures. If YouTube starts

@@ -81,8 +81,8 @@ export async function fetchRetry(url: string, init: RequestInit = {}, opts: Retr
 
 // ---- Apify actors ---------------------------------------------------------------------------------------------------
 //
-// Runs an Apify actor synchronously and returns its dataset items: x-ingest (xquik/x-tweet-scraper) and
-// youtube-ingest (apihq/youtube-transcript-scraper). One attempt only: a retry would start (and pay for) a second
+// Runs an Apify actor synchronously and returns its dataset items: youtube-ingest
+// (apihq/youtube-transcript-scraper). One attempt only: a retry would start (and pay for) a second
 // actor run, and the next scheduled run, 5 minutes later, asks again anyway.
 
 export type ActorOptions = { timeoutS: number; fetcher?: typeof fetch }
@@ -90,7 +90,7 @@ export type ActorOptions = { timeoutS: number; fetcher?: typeof fetch }
 /**
  * POSTs `input` to the actor's run-sync-get-dataset-items endpoint. The actor gets `timeoutS` to finish; our request
  * waits 10 s longer. Throws "apify: …" on an error answer (402: the account is out of credit or over its plan's
- * limit, said in words since it stops both sources until someone acts), a body that isn't a list, or no answer.
+ * limit, said in words since it stops transcripts until someone acts), a body that isn't a list, or no answer.
  */
 export async function runActor<T>(token: string, actor: string, input: unknown, opts: ActorOptions): Promise<T[]> {
   const url = `https://api.apify.com/v2/acts/${actor}/run-sync-get-dataset-items?timeout=${opts.timeoutS}`

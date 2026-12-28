@@ -1247,9 +1247,9 @@ Deno.test('us_mentioned_tickers: Telegram and X tickers since a time, merged; li
   }
 })
 
-// ---- X: backfill and polling (fake actor) ----
+// ---- X: backfill and polling (fake search) ----
 
-import { pollAccounts, POLL_PER_ACCOUNT, type XItem, type XRequest } from '../functions/_shared/x.ts'
+import { alertQuiet, pollAccounts, POLL_LIMIT, type XItem, type XRequest } from '../functions/_shared/x.ts'
 
 const X_ACC = 'xtestaccount'
 const xItem = (id: number, minutesAgo: number, over: Partial<XItem> = {}): XItem => ({
@@ -1286,34 +1286,54 @@ Deno.test('pollAccounts: a new account is backfilled; later polls ask from the l
     const source = (req: XRequest) => (asked.push(req), Promise.resolve(answer))
 
     const s1 = await pollAccounts(db, source)
-    assertEquals([asked.length, asked[0].handles, asked[0].perAccount, asked[0].sinceTime], [1, [X_ACC], 20, undefined])
+    assertEquals([asked.length, asked[0].handles, asked[0].limit, asked[0].sinceTime], [1, [X_ACC], 20, undefined])
     assertEquals([s1.new_posts, s1.backfilled.map((b) => [b.account, b.ok, b.posts])], [1, [[X_ACC, true, 1]]])
     let acc = await xAccount()
     assertEquals([acc.name, acc.x_user_id, acc.description, acc.followers, acc.verified, acc.last_error, !!acc.last_polled_at], ['X Test', '42', 'Charts and stats', 1234, true, null, true])
     const polledAt = Date.parse(acc.last_polled_at)
 
-    // next poll: from the last poll minus the overlap; the known post's text refreshes (an edit), the new one is added
+    // next poll: from the last poll, no overlap; a known post's text refreshes, the new one is added
     answer = [xItem(1, 60, { text: 'post 1, edited' }), xItem(4, 1)]
     const s2 = await pollAccounts(db, source)
-    assertEquals([asked[1].handles, asked[1].sinceTime!.getTime(), s2.new_posts], [[X_ACC], polledAt - 10 * 60_000, 1])
-    assertEquals([asked[1].perAccount, typeof s2.items, s2.capped], [POLL_PER_ACCOUNT, 'number', undefined]) // well under the cap
+    assertEquals([asked[1].handles, asked[1].sinceTime!.getTime(), s2.new_posts], [[X_ACC], polledAt, 1])
+    assertEquals([asked[1].limit, s2.items, s2.capped], [POLL_LIMIT, 2, undefined]) // well under the cap
     const posts = await xPosts()
     assertEquals(posts.map((p) => p.text), ['post 4', 'post 1, edited'])
 
-    // the actor fails: the error is reported, the poll time stays (the next run asks from the same point)
+    // the next one asks from the second after the newest post, so that post isn't paid for again
+    assertEquals(Date.parse((await xAccount()).last_polled_at), Date.parse(posts[0].ts) + 1000)
+
+    // the search fails: the error is reported, the poll time stays (the next run asks from the same point)
     acc = await xAccount()
-    const s3 = await pollAccounts(db, () => Promise.reject(new Error('apify: HTTP 402: not enough credit')))
-    assertEquals(s3.error, 'x: apify: HTTP 402: not enough credit')
+    const s3 = await pollAccounts(db, () => Promise.reject(new Error('xquik: HTTP 402: out of credits')))
+    assertEquals(s3.error, 'x: xquik: HTTP 402: out of credits')
     const after = await xAccount()
-    assertEquals([after.poll_errors, after.last_error], [1, 'apify: HTTP 402: not enough credit'])
+    assertEquals([after.poll_errors, after.last_error], [1, 'xquik: HTTP 402: out of credits'])
     assertEquals(after.last_polled_at, acc.last_polled_at) // moving it would skip the posts since the last success
 
-    // an empty answer (quiet accounts, or an actor that broke quietly): ok, but the next poll asks from the same point
+    // an empty answer (quiet accounts, or a source that broke quietly): ok, but the next poll asks from the same point
     const s4 = await pollAccounts(db, () => Promise.resolve([]))
     const quiet = await xAccount()
     assertEquals([s4.error, s4.new_posts, s4.items, quiet.poll_errors, quiet.last_error], [undefined, 0, 0, 0, null])
     assertEquals([quiet.last_polled_at, s4.kept_since], [acc.last_polled_at, new Date(Date.parse(acc.last_polled_at)).toISOString()])
   })
+})
+
+Deno.test('alertQuiet: a day without a post alerts once a day; a shorter quiet, or posts, does not', async () => {
+  const sent: string[] = []
+  const send = (t: string) => (sent.push(t), Promise.resolve(true))
+  const ago = (h: number) => new Date(Date.now() - h * 3600_000).toISOString()
+  assertEquals([await alertQuiet(db, undefined, send), await alertQuiet(db, ago(23), send), sent.length], [false, false, 0])
+  assertEquals([await alertQuiet(db, ago(25), send), sent.length], [true, 1])
+  const { data, error } = await db.from('ingest_runs').insert({ job: 'x-ingest', started_at: ago(1), ok: true, summary: { quiet_alert: true } }).select('id').single()
+  if (error) throw new Error(error.message)
+  try {
+    assertEquals([await alertQuiet(db, ago(26), send), sent.length], [false, 1])
+    await db.from('ingest_runs').update({ started_at: ago(25) }).eq('id', data.id)
+    assertEquals([await alertQuiet(db, ago(49), send), sent.length], [true, 2])
+  } finally {
+    await db.from('ingest_runs').delete().eq('id', data.id)
+  }
 })
 
 Deno.test('X gate: posts are read with the post they quote, labeled and tagged; an edit or a new event re-gates them', async () => {
