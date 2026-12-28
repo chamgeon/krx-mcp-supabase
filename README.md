@@ -49,7 +49,7 @@ news for why a stock moved.
 | `get_my_channels()` | Channels the logged-in user follows (their default feed) |
 | `set_my_channels(channels)` | Replaces the user's followed channels; collects new ones first |
 | `update_my_channels(add?, remove?)` | Follows / unfollows channels |
-| `add_youtube_channel(channel)` | Starts collecting a YouTube channel (@handle, link or `UC…` id): its newest 5 videos now, every new upload after; transcripts follow within ~10 min. Up to 20 channels |
+| `add_youtube_channel(channel, language?)` | Starts collecting a YouTube channel (@handle, link or `UC…` id): its newest 5 videos within minutes, every new upload after; transcripts follow within ~30 min, in Korean unless `language` is given. Up to 50 channels |
 | `get_my_youtube_channels()` | YouTube channels the user follows, with transcript counts and the latest video |
 | `list_youtube_channels()` | Collected YouTube channels with videos with a transcript, videos still waiting for one, the latest video and poll status |
 | `update_my_youtube_channels(add?, remove?)` | Follows / unfollows YouTube channels (titles of collected channels work too) |
@@ -231,7 +231,7 @@ update telegram_messages set gated_at = null where username = 'insidertracking';
 #### YouTube transcripts
 
 `youtube-ingest` polls each collected YouTube channel's RSS feed every 5 minutes and fetches the transcripts of new
-videos through an [Apify](https://apify.com) actor (`apihq/youtube-transcript-scraper`, about $0.003 a transcript, a
+videos through an [Apify](https://apify.com) actor (`apihq/youtube-transcript-scraper`, about $0.0009 a transcript, a
 failed one not charged). YouTube refuses caption requests from cloud IPs, so the transcripts can't be fetched from
 Supabase directly. Create an Apify account, copy its API token (Settings → API & Integrations), then:
 
@@ -258,9 +258,9 @@ that isn't there yet (captions take a while after upload; a live stream has none
 
 The feed answers 503 to about a third of polls every day ~12:00–17:00 KST, from any IP. A failed feed poll doesn't
 fail the run: every channel is polled again 5 minutes later. A channel with no successful fetch for an hour is read by
-the hourly `youtube-pages` job (`youtube-ingest?mode=pages`) from its `/videos` page, and each new video's watch page
-for its exact upload time (live streams and Shorts aren't on that page: they wait for the feed). A failed sweep is what
-alerts, and the 18:00 report counts the pages fetched.
+the hourly `youtube-pages` job (`youtube-ingest?mode=pages`) from its `/videos` page. Videos stored that way have an
+approximate publish time ("2 hours ago") and no description; live streams and Shorts aren't on that page and wait for
+the feed. A failed sweep is what alerts, and the 18:00 report counts the pages fetched.
 
 ```sql
 -- Videos and their transcript state

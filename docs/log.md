@@ -446,7 +446,24 @@ What was done and why. Oldest first; new entries go at the bottom.
 - No `Accept-Language` header: with `en`, titles come back machine-translated. Live streams and Shorts aren't on
   `/videos`: they wait for the feed.
 
+## 2026-12-28 — YouTube: no watch pages, adding a channel without the feed, `ko` by default
+- Watch pages answer 429 from Supabase (temporary probe function in Seoul, Mumbai, us-east-1; the first calls were a
+  burst, but spaced ones minutes later got it too), while `/videos` answers. No sweep had needed one yet (21 runs, 0
+  swept).
+- **Decided:** the sweep reads only `/videos`: title and "2 hours ago" (Korean or English), so a swept video's time is
+  approximate and it has no description. Good enough for sorting, `days` and the 48 h transcript limit. A page with no
+  readable time at all fails. Not checked any more: a collab video that belongs to another channel.
+- `add_youtube_channel` needed the feed twice, so it failed often ~12:00–17:00 KST. Now it checks the channel's `/videos`
+  page and saves it (`last_ok_at` = now, so the sweep waits an hour); the next feed poll stores the videos.
+- The language is no longer guessed from titles: `ko` unless the AI passes `language` (the descriptions tell it to).
+  Apify takes one language a call; without one it prefers English, also for dubbed Korean videos.
+- At most 50 channels (was 20).
+- `_shared/youtube.ts` split: only `embeddedJson` was shared. Collection is in `youtube-ingest/` (`feed.ts`, `pages.ts`,
+  `transcripts.ts`), finding a channel and reading transcripts in `mcp/youtube.ts`.
+
 ## Open
+- YouTube channels are polled one after another, none started after 25 s (11 took ~16 s on 12-28, two feeds failing):
+  near 50 channels a run won't reach them all.
 - youtube-pages (12-27): after a few days, check the report's page counts and the sweeps' failures. If YouTube starts
   refusing the pages from cloud IPs: the Data API (`playlistItems.list` on the `UU…` uploads playlist, 1 unit a call).
 - Stage 2 of 12-15, after stage 1 has run a day with clean runs and no tool-call errors: recreate `telegram_feed`

@@ -1,14 +1,15 @@
 // MCP tools for YouTube channels: add a channel, follow channels, list videos, read a transcript in parts.
-// Collection lives in ../_shared/youtube.ts; scheduled polling and transcripts in ../youtube-ingest.
+// Collection (new videos and their transcripts) lives in ../youtube-ingest.
 
 import type { McpServer } from 'npm:@modelcontextprotocol/server@2.4.0'
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { z } from 'npm:zod@4.6.7'
-import { clock, fetchFeed, guessLanguage, pollChannel, resolveChannel, type Segment, transcriptMatches, transcriptPart } from '../_shared/youtube.ts'
+import { fetchRetry } from '../_shared/net.ts'
+import { embeddedJson } from '../_shared/youtube.ts'
 import { step } from './timing.ts'
 
-// Cap on collected channels: every new video costs a transcript (~$0.003), so adding channels can't run up the bill
-const MAX_YT_CHANNELS = 20
+// Cap on collected channels: every new video costs a transcript (~$0.0009), so adding channels can't run up the bill
+const MAX_YT_CHANNELS = 50
 // Default and largest part of a transcript per call. ~6,000 Korean characters is a few thousand tokens and ~18 KB
 // (3 bytes a character), inside SIZE-1's 20 KB p95; the largest, ~45 KB, stays under SIZE-2's 64 KB. A model reads
 // further parts with from_seconds.
@@ -50,6 +51,142 @@ type VideoRow = {
   transcript_chars?: number | null
 }
 
+// ---- Channels people add (add_youtube_channel) ----
+
+/**
+ * A channel id from what people paste: a channel id (UC…), a youtube.com/channel/UC… link, an @handle (or its
+ * youtube.com/@handle link), which is looked up on the channel's page (its canonical link names the channel id; the
+ * page loads from Supabase's regions, checked 2026-11-20), or a video link (watch?v=, youtu.be/, shorts/, live/,
+ * embed/), whose channel comes from YouTube's public oEmbed (author_url: the channel's @handle link). Null when it
+ * isn't one of these, or the handle or video doesn't exist.
+ */
+export async function resolveChannel(input: string, fetcher: typeof fetch = fetch): Promise<string | null> {
+  let s = input.trim()
+  const id = s.match(/(?:^|\/channel\/)(UC[A-Za-z0-9_-]{22})(?:$|[/?#])/)
+  if (id) return id[1]
+  const video = videoIdOf(s)
+  if (video) {
+    const res = await fetcher(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/watch?v=${video}`)}`)
+    if (res.status === 404 || res.status === 400 || res.status === 401) return null // no such video, or private
+    if (!res.ok) throw new Error(`youtube oembed for ${video}: HTTP ${res.status}`)
+    const author = String((await res.json()).author_url ?? '')
+    const byId = author.match(/\/channel\/(UC[A-Za-z0-9_-]{22})/)
+    if (byId) return byId[1]
+    s = author
+  }
+  const handle = s.match(/^(?:https?:\/\/)?(?:(?:www|m)\.)?(?:youtube\.com\/)?@([^/?#\s]+)/)
+  if (!handle) return null
+  const res = await fetcher(`https://www.youtube.com/@${encodeURIComponent(decodeURIComponent(handle[1]))}`, {
+    headers: { 'User-Agent': 'Mozilla/5.0', 'Accept-Language': 'ko,en;q=0.8' },
+  })
+  if (res.status === 404) return null
+  if (!res.ok) throw new Error(`youtube.com/@${handle[1]}: HTTP ${res.status}`)
+  const html = await res.text()
+  return html.match(/<link rel="canonical" href="https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{22})"/)?.[1] ??
+    html.match(/"channelId":"(UC[A-Za-z0-9_-]{22})"/)?.[1] ?? null
+}
+
+/** The video id in a YouTube video link (watch?v=, youtu.be/, shorts/, live/, embed/), else null. */
+export function videoIdOf(input: string): string | null {
+  const s = input.trim()
+  return s.match(/^(?:https?:\/\/)?(?:(?:www|m|music)\.)?youtube\.com\/(?:watch\?(?:[^#]*&)?v=|shorts\/|live\/|embed\/)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/)?.[1] ??
+    s.match(/^(?:https?:\/\/)?youtu\.be\/([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/)?.[1] ?? null
+}
+
+/**
+ * A channel's title, from its /videos page (it answers when the feed is down). Null when YouTube says the channel
+ * doesn't exist (HTTP 200 with an error alert, or a 404); throws when the page can't be read.
+ */
+export async function fetchChannelPage(channelId: string, fetcher: typeof fetch = fetch): Promise<{ title: string } | null> {
+  const label = `videos page ${channelId}`
+  const res = await fetchRetry(`${channelLink(channelId)}/videos`, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; kr-stock-mcp/1.0)' } }, {
+    retry5xx: true, label, fetcher,
+  })
+  if (!res.ok) {
+    await res.body?.cancel()
+    if (res.status === 404) return null
+    throw new Error(`${label}: HTTP ${res.status}`)
+  }
+  // deno-lint-ignore no-explicit-any
+  const data = embeddedJson(await res.text(), 'ytInitialData') as any
+  const title = data?.metadata?.channelMetadataRenderer?.title
+  if (!title) {
+    // deno-lint-ignore no-explicit-any
+    if (data?.alerts?.some((a: any) => a.alertRenderer?.type === 'ERROR')) return null
+    throw new Error(`${label}: no channel data (page changed, or refused)`)
+  }
+  return { title }
+}
+
+// ---- Reading transcripts in parts (get_youtube_transcript) ----
+// A transcript runs ~500 characters a minute: 2–8k for a 5–15 minute video, 60k+ for a two-hour live stream. MCP
+// clients cap a tool's answer (Claude Code warns above ~10k tokens and cuts at 25k; others are similar or stricter),
+// so the tool returns one part at a time, cut at a segment, and says where the next one starts.
+
+export type Segment = { start: number; duration: number; text: string }
+
+/** 75 → "1:15", 3725 → "1:02:05" */
+export function clock(seconds: number): string {
+  const t = Math.max(0, Math.floor(seconds))
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60
+  return h ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`
+}
+
+const segText = (s: Segment) => s.text.replace(/\s+/g, ' ').trim()
+
+/**
+ * The part of a transcript from `fromSeconds`, at most `maxChars` (at least one segment), with a [m:ss] marker at
+ * each new minute so an answer can point into the video. `next_from` is where the next part starts (null at the end).
+ */
+export function transcriptPart(segments: Segment[], fromSeconds: number, maxChars: number) {
+  const segs = segments.filter((s) => segText(s))
+  const first = segs.findIndex((s) => s.start >= fromSeconds - 1e-6)
+  if (first < 0) return { text: '', from: null, to: null, next_from: null }
+  let text = ''
+  let minute = -1
+  let i = first
+  for (; i < segs.length; i++) {
+    const m = Math.floor(segs[i].start / 60)
+    const piece = (m !== minute ? `${text ? '\n' : ''}[${clock(segs[i].start)}] ` : ' ') + segText(segs[i])
+    if (text && text.length + piece.length > maxChars) break
+    text += piece
+    minute = m
+  }
+  const last = segs[i - 1]
+  return { text, from: segs[first].start, to: last.start + last.duration, next_from: i < segs.length ? segs[i].start : null }
+}
+
+/**
+ * Where a word or phrase comes up in a transcript: up to `max` excerpts of about ±`around` characters, with the time
+ * each starts at. Spaces are optional between the query's characters (auto-captions space Korean words loosely).
+ */
+export function transcriptMatches(segments: Segment[], query: string, max = 8, around = 160) {
+  const q = query.replace(/\s+/g, '')
+  if (!q) return []
+  const segs = segments.filter((s) => segText(s))
+  const starts: number[] = [] // character offset of each segment in the joined text
+  let joined = ''
+  for (const s of segs) {
+    starts.push(joined.length + (joined ? 1 : 0))
+    joined += (joined ? ' ' : '') + segText(s)
+  }
+  const re = new RegExp([...q].map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*'), 'gi')
+  const out: { at: number; time: string; excerpt: string }[] = []
+  let lastEnd = -1
+  for (const m of joined.matchAll(re)) {
+    if (m.index! < lastEnd) continue // inside the previous excerpt
+    const from = Math.max(0, m.index! - around), to = Math.min(joined.length, m.index! + m[0].length + around)
+    let k = 0
+    while (k + 1 < starts.length && starts[k + 1] <= m.index!) k++
+    out.push({ at: segs[k].start, time: clock(segs[k].start), excerpt: (from ? '…' : '') + joined.slice(from, to) + (to < joined.length ? '…' : '') })
+    lastEnd = to
+    if (out.length >= max) break
+  }
+  return out
+}
+
+// ---- Tools ----
+
 export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient, userId: string | null) {
   // A collected channel from an id, @handle, link or its exact title; else, for an id/@handle/link, the channel id
   // it names (not collected yet). Error message when it's none of these.
@@ -68,23 +205,32 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
     return { id, collected: !!data?.length, active: data?.[0]?.active }
   }
 
-  // Makes sure a channel is collected: a new one is checked (its feed), saved and polled now (its newest 5 videos;
-  // transcripts follow within minutes, from youtube-ingest). Its transcript language is the one given, else guessed
-  // from its titles; a language given for a collected channel replaces its own, and its waiting videos are retried now.
-  // An inactive one is checked (its feed) before it's reactivated, so a dead channel stays off.
+  // The channel's title from its page, or why it can't be added
+  async function checkChannel(id: string): Promise<{ title: string } | { error: string }> {
+    try {
+      return await step('yt_page', fetchChannelPage(id)) ?? { error: `YouTube has no channel ${id}` }
+    } catch (e) {
+      return { error: `could not read the channel from YouTube right now, try again later (${(e as Error).message})` }
+    }
+  }
+
+  // Makes sure a channel is collected: a new one is checked (its /videos page) and saved; youtube-ingest's next poll
+  // stores its newest 5 videos, and their transcripts follow. Its transcript language is the one given, else ko; a
+  // language given for a collected channel replaces its own, and its waiting videos are retried now. An inactive one is
+  // checked before it's reactivated, so a dead channel stays off. The check counts as a fetch (last_ok_at): the feed gets
+  // an hour before the page sweep steps in.
   async function ensureChannel(input: string, language?: string): Promise<
-    { ok: true; id: string; status: string; new_videos?: number } | { ok: false; error: string }
+    { ok: true; id: string; status: string } | { ok: false; error: string }
   > {
     const f = await findChannel(input)
     if ('error' in f) return { ok: false, error: f.error }
     if (f.collected) {
       if (f.active === false) {
-        try {
-          await step('yt_feed', fetchFeed(f.id))
-        } catch (e) {
-          return { ok: false, error: `no public feed for ${f.id}: ${(e as Error).message}` }
-        }
-        await step('yt_reactivate', supabase.from('youtube_channels').update({ active: true }).eq('channel_id', f.id))
+        const page = await checkChannel(f.id)
+        if ('error' in page) return { ok: false, error: page.error }
+        const { error } = await step('yt_reactivate', supabase.from('youtube_channels')
+          .update({ active: true, last_ok_at: new Date().toISOString() }).eq('channel_id', f.id))
+        if (error) throw new Error(error.message)
       }
       if (language) {
         const { data: changed, error } = await step('yt_language', supabase.from('youtube_channels').update({ language })
@@ -103,19 +249,13 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
     if ((count ?? 0) >= MAX_YT_CHANNELS) {
       return { ok: false, error: `the collection limit (${MAX_YT_CHANNELS} YouTube channels) is reached; ask the operator to raise it` }
     }
-    let feed: Awaited<ReturnType<typeof fetchFeed>>
-    try {
-      feed = await step('yt_feed', fetchFeed(f.id))
-    } catch (e) {
-      return { ok: false, error: `no public feed for ${f.id}: ${(e as Error).message}` }
-    }
+    const page = await checkChannel(f.id)
+    if ('error' in page) return { ok: false, error: page.error }
     const { error } = await step('yt_channel_insert', supabase.from('youtube_channels').insert({
-      channel_id: f.id, title: feed.title, language: language ?? guessLanguage(feed), added_by: userId,
+      channel_id: f.id, title: page.title, language: language ?? 'ko', added_by: userId, last_ok_at: new Date().toISOString(),
     }))
     if (error) throw new Error(error.message)
-    const poll = await step('yt_poll', pollChannel(supabase, f.id))
-    if (!poll.ok) return { ok: false, error: poll.error ?? 'poll failed' }
-    return { ok: true, id: f.id, status: 'added', new_videos: poll.new_videos }
+    return { ok: true, id: f.id, status: 'added' }
   }
 
   async function follow(ids: string[]): Promise<boolean> {
@@ -179,16 +319,16 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
     {
       title: '유튜브 채널 추가',
       description:
-        'Starts collecting a YouTube channel for everyone on this deployment (its newest 5 videos now, then every new ' +
-        'upload) and follows it for the current user. Transcripts arrive within about 10 minutes of a video being ' +
-        'stored, once YouTube has captions for it, in the channel\'s language: guessed from its titles (Korean, ' +
-        'Japanese, else English) unless given. Pass language for a channel in another language, or to correct a ' +
-        'collected channel whose transcripts never arrive. Accepts an @handle, a channel link, a link to any of its ' +
+        'Starts collecting a YouTube channel for everyone on this deployment (its newest 5 videos within minutes, then ' +
+        'every new upload) and follows it for the current user. Transcripts arrive within about 30 minutes of a video ' +
+        'being stored, once YouTube has captions for it. They are requested in Korean (ko) unless language is given: ' +
+        'always pass language when the channel is not in Korean, or its transcripts never arrive. Passing it for a ' +
+        'collected channel corrects its language. Accepts an @handle, a channel link, a link to any of its ' +
         'videos, or a UC… id.',
       inputSchema: z.object({
         channel: z.string().min(1).describe('@handle, https://www.youtube.com/@handle, a video link (watch?v=…, youtu.be/…, shorts/…), or a UC… channel id'),
         language: z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/).optional()
-          .describe('the language the channel speaks, as an ISO 639-1 code (ko, en, ja, zh…); default: guessed'),
+          .describe('the language the channel speaks, as an ISO 639-1 code (ko, en, ja, zh…); default ko. Required in practice for a channel that is not in Korean'),
       }),
     },
     async ({ channel, language }) => {
@@ -204,7 +344,9 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
         status: r.status,
         transcript_language: ch?.language ?? null,
         ...(followed ? { followed_by_you: true } : { note: 'Collected for everyone on this deployment. Following is not available on this connection.' }),
-        ...(r.status === 'added' ? { transcripts: 'fetched in the background within about 10 minutes' } : {}),
+        ...(r.status === 'added' ? {
+          videos: 'the newest 5 are stored within a few minutes (later if YouTube\'s feed is down); transcripts follow within about 30 minutes',
+        } : {}),
         latest_videos: (vids ?? []).map((v) => ({
           video_id: v.video_id, title: v.title, published: kst(v.published_at), transcript: v.transcript_status, link: videoLink(v.video_id),
         })),
@@ -244,7 +386,8 @@ export function registerYoutubeTools(server: McpServer, supabase: SupabaseClient
       title: '내 유튜브 채널 추가/삭제',
       description:
         "Adds and/or removes YouTube channels from the current user's followed list (channel titles of collected " +
-        'channels work too). A channel not collected yet is added first. Removing only unfollows; collection continues.',
+        'channels work too). A channel not collected yet is added first, with Korean ' +
+        'transcripts: add a channel that is not in Korean with add_youtube_channel and its language instead. Removing only unfollows; collection continues.',
       inputSchema: z.object({
         add: z.array(z.string()).max(20).optional().describe('channels to follow: @handle, channel or video link, UC… id, or a collected channel\'s title'),
         remove: z.array(z.string()).max(20).optional().describe('channels to unfollow'),

@@ -1,6 +1,6 @@
 // Polls every active YouTube channel in public.youtube_channels for new uploads (its RSS feed) and fetches the
 // transcripts of videos still waiting for one (an Apify actor); hourly, reads the /videos page of channels the feed
-// couldn't fetch for an hour. See ../_shared/youtube.ts.
+// couldn't fetch for an hour. See feed.ts, pages.ts and transcripts.ts.
 //
 // Called by pg_cron (sql/cron.example.sql). Protected by the x-ingest-secret header.
 //
@@ -22,22 +22,15 @@
 import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import { deadline, monitored, refuse } from '../_shared/ops.ts'
-import {
-  apifyTranscripts,
-  pollChannel,
-  type PollResult,
-  sweepChannel,
-  type SweepResult,
-  transcriptBatch,
-  type TranscriptSummary,
-  UNRESOLVED_AFTER_MS,
-} from '../_shared/youtube.ts'
+import { pollChannel, type PollResult } from './feed.ts'
+import { sweepChannel, type SweepResult, UNRESOLVED_AFTER_MS } from './pages.ts'
+import { apifyTranscripts, transcriptBatch, type TranscriptSummary } from './transcripts.ts'
 
 // The run's budget (150 s in all): no channel's poll starts after POLLS_BY_MS (a hung feed takes ~18 s: 3 tries of 5 s),
 // and the transcript call (up to 110 s) only before TRANSCRIPTS_BY_MS. Skipped work is the next run's.
 const POLLS_BY_MS = 25_000
 const TRANSCRIPTS_BY_MS = 30_000
-// The sweep: no channel starts after this (a channel is ~1–6 pages of ~0.3–0.5 s; 2 tries of 10 s at worst each)
+// The sweep: no channel starts after this (a channel is one page of ~0.3–0.5 s; 2 tries of 10 s at worst)
 const SWEEP_BY_MS = 100_000
 
 const INGEST_SECRET = Deno.env.get('INGEST_SECRET')!
@@ -125,7 +118,7 @@ async function sweep(): Promise<Response> {
       swept: results.length,
       resolved: results.length - failed.length,
       ...(deferred ? { deferred } : {}),
-      pages: results.reduce((n, r) => n + r.pages, 0),
+      pages: results.length, // one /videos page a channel (the daily report counts them)
       new_videos: results.reduce((n, r) => n + r.new_videos, 0),
       results,
     },

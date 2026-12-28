@@ -23,7 +23,7 @@
 --               due (Apify; needs the APIFY_API_KEY secret).
 --   youtube-pages  hourly, on the hour, daily  (youtube-ingest?mode=pages)
 --               channels with no successful fetch for an hour (the feed answers 503 ~12:00–17:00 KST), from their
---               /videos page and each new video's watch page. Its failures are what alert for YouTube polling.
+--               /videos page. Its failures are what alert for YouTube polling.
 --   x-ingest  every 5 min (4 min after telegram-ingest), daily
 --               new posts from every collected X account, one Apify run for all of them (needs APIFY_API_KEY).
 --   market-ingest  ?set=live  every 5 min (1 min after kis-ingest), 09:01–01:56 KST  (00–16 UTC)  Mon–Fri
