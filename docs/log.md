@@ -473,15 +473,18 @@ What was done and why. Oldest first; new entries go at the bottom.
 - A day without a post from any account alerts, once a day (longest quiet stretch before: 16 h).
 - `quoted_url` held the link's JSON object instead of the URL, for all 89 quotes stored so far; fixed for new posts.
 
+## 2026-12-29 — Engagement count columns dropped (stage 2 of 12-15)
+- Migration 20261229000000: `telegram_feed` without `views`; dropped `telegram_messages.views` / `edited` and
+  `x_posts.views` / `likes` / `reposts` / `replies`. No function to deploy: the code stopped using them in stage 1.
+- Safe now: 14 days of tool calls without an error about them; the ingests run clean.
+- For tidiness, not space: the values are ~65 KB in all, of a 393 MB database.
+
 ## Open
-- X: the 89 old `quoted_url` values are still JSON (12-28).
 - YouTube channels are polled one after another, none started after 25 s (11 took ~16 s on 12-28, two feeds failing):
   near 50 channels a run won't reach them all.
 - youtube-pages (12-27): after a few days, check the report's page counts and the sweeps' failures. If YouTube starts
   refusing the pages from cloud IPs: the Data API (`playlistItems.list` on the `UU…` uploads playlist, 1 unit a call).
-- Stage 2 of 12-15, after stage 1 has run a day with clean runs and no tool-call errors: recreate `telegram_feed`
-  without `views` (drop + create), then drop `telegram_messages.views` / `edited` and `x_posts.views` / `likes` /
-  `reposts` / `replies`. Not before: the mcp deployed until then selects `views` from the table directly.
+- Push migration 20261229000000 to production (12-29): `supabase db push --remote`.
 - Cold calls: move the database to us-east-1 when latency becomes a problem (decided 12-10; new project + data
   migration; the Seoul ingest jobs would then write across the Pacific). Set aside: keep-warm ping, keys-in-worker
   (≤ ~60 ms a call), answering `server/discover` on the landing copy (may make tool calls colder; test first).
