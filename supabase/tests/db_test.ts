@@ -1249,7 +1249,7 @@ Deno.test('us_mentioned_tickers: Telegram and X tickers since a time, merged; li
 
 // ---- X: backfill and polling (fake search) ----
 
-import { alertQuiet, pollAccounts, POLL_LIMIT, type XItem, type XRequest } from '../functions/_shared/x.ts'
+import { alertQuiet, pollAccounts, POLL_LIMIT, type XItem, XquikDown, type XRequest } from '../functions/_shared/x.ts'
 
 const X_ACC = 'xtestaccount'
 const xItem = (id: number, minutesAgo: number, over: Partial<XItem> = {}): XItem => ({
@@ -1310,6 +1310,9 @@ Deno.test('pollAccounts: a new account is backfilled; later polls ask from the l
     const after = await xAccount()
     assertEquals([after.poll_errors, after.last_error], [1, 'xquik: HTTP 402: out of credits'])
     assertEquals(after.last_polled_at, acc.last_polled_at) // moving it would skip the posts since the last success
+    // Xquik down: the same, plus how many polls in a row have failed (alertWorthy); a 402 isn't counted as down
+    const s3b = await pollAccounts(db, () => Promise.reject(new XquikDown('xquik: HTTP 503: busy')))
+    assertEquals([s3.down_polls, s3b.down_polls, (await xAccount()).last_polled_at], [undefined, 2, acc.last_polled_at])
 
     // an empty answer (quiet accounts, or a source that broke quietly): ok, but the next poll asks from the same point
     const s4 = await pollAccounts(db, () => Promise.resolve([]))

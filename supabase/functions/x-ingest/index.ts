@@ -10,14 +10,15 @@
 // with the one it quotes. It runs only when ANTHROPIC_API_KEY is set.
 //
 // Needs the XQ_API_KEY secret (Xquik). A day without a post from any account alerts once a day (alertQuiet).
-// Returns 500 when the search fails or every gate call fails, so ingest_runs records it and the operator is alerted (hourly at most); the next run asks again from
-// the same point, so nothing is missed.
+// Returns 500 when the search fails or every gate call fails, so ingest_runs records it and the operator is alerted
+// (hourly at most; Xquik being down or busy only after 12 polls in a row: alertWorthy). The next run asks again from the
+// same point, so nothing is missed.
 
 import 'jsr:@supabase/functions-js@2.119.0/edge-runtime.d.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2.119.0'
 import Anthropic from 'npm:@anthropic-ai/sdk@1.5.0'
 import { monitored, refuse } from '../_shared/ops.ts'
-import { alertQuiet, pollAccounts, xquikPosts } from '../_shared/x.ts'
+import { alertQuiet, alertWorthy, pollAccounts, xquikPosts } from '../_shared/x.ts'
 import { gateBatch, type GateSummary, X_POSTS } from '../telegram-ingest/gating.ts'
 
 const INGEST_SECRET = Deno.env.get('INGEST_SECRET')!
@@ -53,4 +54,4 @@ Deno.serve(monitored('x-ingest', supabase, async (req) => {
   const failed = sum.backfilled.filter((b) => !b.ok)
   const error = [sum.error, ...failed.map((b) => `${b.account}: ${b.error}`), gate?.error].filter(Boolean).join('; ')
   return Response.json({ ran_in: HERE_REGION, ...sum, ...(quietAlert ? { quiet_alert: true } : {}), ...(gate ? { gate } : {}), ...(error ? { error } : {}) }, { status: error ? 500 : 200 })
-}))
+}, { alertOn: alertWorthy }))

@@ -288,7 +288,8 @@ supabase secrets set XQ_API_KEY=<Xquik API key>
 ```
 
 One search every 5 minutes covers all accounts. A new account gets its latest 20 posts once; after that each search asks
-for posts after the newest one already returned. A day without any post sends a Telegram alert.
+for posts after the newest one already returned. A day without any post sends a Telegram alert;
+so do 12 polls in a row that fail because Xquik is down or busy (other failures alert at once).
 Reposts are left out in the search (not paid for); posts, quotes and the author's replies are kept, with image URLs.
 The gate (as for Telegram, with `ANTHROPIC_API_KEY`) labels each new post market or noise and tags its stocks and
 events, reading it with the post it quotes; an event added to `telegram_events` applies to X posts too.

@@ -479,12 +479,19 @@ What was done and why. Oldest first; new entries go at the bottom.
 - Safe now: 14 days of tool calls without an error about them; the ingests run clean.
 - For tidiness, not space: the values are ~65 KB in all, of a 393 MB database.
 
+## 2026-12-30 — X: Xquik being down alerts only after 12 failed polls in a row
+- 12-29 20:24 to 12-30 07:49 KST: 90 of 144 runs failed, all HTTP 503 "busy"; 12 alerts, nothing to do. No posts lost
+  (23 stored, the same 23 when searched again), the latest 58 min late.
+- **Decided:** a 5xx or no answer alerts from the 12th failed poll in a row (~1 h; that night: 2 streaks). Out of credits,
+  a bad key, a failed backfill or gate still alert at once.
+- One search for all 5 accounts stays: 9 rounds from a home connection, avg 4.6 s vs 4.8 s for one search per account
+  in turn (~1 s each), same posts. If Xquik keeps failing: X's API (~$7 a month).
+
 ## Open
 - YouTube channels are polled one after another, none started after 25 s (11 took ~16 s on 12-28, two feeds failing):
   near 50 channels a run won't reach them all.
 - youtube-pages (12-27): after a few days, check the report's page counts and the sweeps' failures. If YouTube starts
   refusing the pages from cloud IPs: the Data API (`playlistItems.list` on the `UU…` uploads playlist, 1 unit a call).
-- Push migration 20261229000000 to production (12-29): `supabase db push --remote`.
 - Cold calls: move the database to us-east-1 when latency becomes a problem (decided 12-10; new project + data
   migration; the Seoul ingest jobs would then write across the Pacific). Set aside: keep-warm ping, keys-in-worker
   (≤ ~60 ms a call), answering `server/discover` on the landing copy (may make tool calls colder; test first).

@@ -2,7 +2,7 @@
 // Run from the repo root: deno task test
 
 import { assert, assertEquals, assertRejects } from 'jsr:@std/assert@1.0.19'
-import { accountName, authorProfile, toRow, type XItem, xquikPosts } from './x.ts'
+import { accountName, alertWorthy, authorProfile, DOWN_ALERT_AFTER, toRow, type XItem, XquikDown, xquikPosts } from './x.ts'
 
 Deno.test('accountName normalizes the ways people paste an account', () => {
   for (const s of ['@CharlieBilello', 'charliebilello', 'x.com/charliebilello', 'https://twitter.com/charliebilello/status/1', 'https://www.x.com/@charliebilello']) {
@@ -114,4 +114,25 @@ Deno.test('xquikPosts: a failed page fails the search; out of credits says so; o
   await assertRejects(() => fakeSearch(new Response('<html>')).source(REQ), Error, 'not JSON')
   await assertRejects(() => fakeSearch({ error: 'x' }).source(REQ), Error, 'no list of posts')
   await assertRejects(() => fakeSearch(first, first).source(REQ), Error, 'no new cursor')
+})
+
+Deno.test('xquikPosts: a 5xx or no answer is XquikDown; an error we can fix is not', async () => {
+  const failure = (source: ReturnType<typeof xquikPosts>) => source(REQ).then(() => null, (e) => e)
+  assertEquals(await failure(fakeSearch(new Response('busy', { status: 503 })).source) instanceof XquikDown, true)
+  const noAnswer = (() => Promise.reject(new DOMException('timed out', 'TimeoutError'))) as unknown as typeof fetch
+  assertEquals(await failure(xquikPosts('key', noAnswer)) instanceof XquikDown, true)
+  for (const status of [401, 402]) {
+    const e = await failure(fakeSearch(new Response('{}', { status })).source)
+    assertEquals([e instanceof Error, e instanceof XquikDown], [true, false])
+  }
+})
+
+Deno.test('alertWorthy: Xquik down only after 12 polls in a row; any other failure at once', () => {
+  const down = (n: number, over = {}) => ({ error: 'x: xquik: HTTP 503', down_polls: n, backfilled: [], ...over })
+  assertEquals([alertWorthy(down(1)), alertWorthy(down(DOWN_ALERT_AFTER - 1)), alertWorthy(down(DOWN_ALERT_AFTER))], [false, false, true])
+  assertEquals(alertWorthy({ error: 'x: xquik: HTTP 402: out of credits', backfilled: [] }), true)
+  assertEquals(alertWorthy(down(1, { gate: { error: 'gate: HTTP 401' } })), true)
+  assertEquals(alertWorthy(down(1, { gate: { gated: 3, failed: 0 } })), false)
+  assertEquals(alertWorthy(down(1, { backfilled: [{ account: 'a', ok: false, posts: 0, error: 'x' }] })), true)
+  assertEquals(alertWorthy(null), true) // the run threw, or its answer isn't JSON
 })

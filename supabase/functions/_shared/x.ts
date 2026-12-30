@@ -22,6 +22,11 @@ export const POLL_LIMIT = 300
 const SEARCH_TIMEOUT_MS = 100_000
 // No post from any account for this long alerts, once per this long (the longest quiet stretch 11-20..12-23: 16 h)
 export const QUIET_ALERT_MS = 24 * 3600_000
+// Polls failing in a row because Xquik is down or busy before it alerts: about an hour (alertWorthy)
+export const DOWN_ALERT_AFTER = 12
+
+/** Xquik gave no answer in time, or a 5xx: it's down or busy, and nothing on our side fixes it. */
+export class XquikDown extends Error {}
 
 /** "@CharlieBilello", "x.com/charliebilello", "https://twitter.com/charliebilello/status/1" → "charliebilello"; null if not a handle. */
 export function accountName(input: string): string | null {
@@ -112,7 +117,7 @@ export function xquikPosts(key: string, fetcher: typeof fetch = fetch): PostSour
     const items: XItem[] = []
     let cursor = ''
     do {
-      if (time.passed()) throw new Error(`xquik: search not finished in ${SEARCH_TIMEOUT_MS / 1000} s (${items.length} posts read)`)
+      if (time.passed()) throw new XquikDown(`xquik: search not finished in ${SEARCH_TIMEOUT_MS / 1000} s (${items.length} posts read)`)
       const page = await searchPage(key, { ...query, ...(cursor ? { cursor } : {}) }, time.left(), fetcher)
       items.push(...page.tweets)
       if (page.has_next_page && (!page.next_cursor || page.next_cursor === cursor)) throw new Error('xquik: more pages, but no new cursor')
@@ -131,10 +136,13 @@ async function searchPage(key: string, params: Record<string, string>, timeoutMs
     res = await fetchRetry(`${SEARCH_URL}?${new URLSearchParams(params)}`, { headers: { 'x-api-key': key } }, { attempts: 1, timeoutMs, label: 'search', fetcher })
     body = await res.text()
   } catch (e) {
-    throw new Error(`xquik: ${(e as Error).message}`)
+    throw new XquikDown(`xquik: ${(e as Error).message}`)
   }
   if (res.status === 402) throw new Error(`xquik: HTTP 402: out of credits, top up at xquik.com: ${body.slice(0, 200)}`)
-  if (!res.ok) throw new Error(`xquik: HTTP ${res.status}: ${body.slice(0, 200)}`)
+  if (!res.ok) {
+    const msg = `xquik: HTTP ${res.status}: ${body.slice(0, 200)}`
+    throw res.status >= 500 ? new XquikDown(msg) : new Error(msg)
+  }
   let page: SearchPage | null
   try {
     page = JSON.parse(body)
@@ -181,12 +189,14 @@ export async function backfillAccount(supabase: SupabaseClient, source: PostSour
 }
 
 // last_polled_at is the point the next poll asks from, so a failure leaves it alone (moving it would skip the posts
-// in between); only the error is recorded
-async function markFailed(supabase: SupabaseClient, usernames: string[], msg: string) {
+// in between); only the error is recorded. Returns how many times in a row they have failed now (the most of any of
+// them), or null when that couldn't be read.
+async function markFailed(supabase: SupabaseClient, usernames: string[], msg: string): Promise<number | null> {
   const { data } = await supabase.from('x_accounts').select('username, poll_errors').in('username', usernames)
   for (const a of data ?? []) {
     await supabase.from('x_accounts').update({ last_error: msg.slice(0, 500), poll_errors: a.poll_errors + 1 }).eq('username', a.username)
   }
+  return data?.length ? Math.max(...data.map((a) => a.poll_errors + 1)) : null
 }
 
 /** The account fields a post's author carries; only those present, so a record without a bio doesn't erase it. */
@@ -222,6 +232,7 @@ export type PollSummary = {
   capped?: true // the answer reached POLL_LIMIT: the oldest posts in the gap may be missing
   kept_since?: string // the answer had no posts, so the next poll asks from this point again
   backfilled: BackfillResult[]
+  down_polls?: number // the poll failed because Xquik is down or busy: how many in a row have failed now
   deferred?: string // work left for the next run (no time left in this one)
   error?: string
 }
@@ -264,7 +275,8 @@ export async function pollAccounts(supabase: SupabaseClient, source: PostSource,
     items = await source({ handles, limit: POLL_LIMIT, sinceTime: new Date(oldest) })
   } catch (e) {
     const msg = readableError((e as Error).message)
-    await markFailed(supabase, handles, msg)
+    const inARow = await markFailed(supabase, handles, msg)
+    if (e instanceof XquikDown && inARow) sum.down_polls = inARow
     sum.error = `x: ${msg}`
     return sum
   }
@@ -286,6 +298,17 @@ export async function pollAccounts(supabase: SupabaseClient, source: PostSource,
   if (uErr) throw new Error(`save poll state: ${uErr.message}`)
   if (!next) sum.kept_since = new Date(oldest).toISOString()
   return sum
+}
+
+/**
+ * Whether a failed run is worth an alert (monitored's alertOn). A poll that failed because Xquik is down or busy isn't
+ * until DOWN_ALERT_AFTER in a row: the next one asks from the same point, so nothing is lost (12-29: 90 failed runs in
+ * a night, 12 alerts, nothing to do). Anything else is at once: no credits, a bad key, a failed backfill or gate.
+ */
+export function alertWorthy(body: unknown): boolean {
+  const b = body as { down_polls?: number; backfilled?: { ok: boolean }[]; gate?: { error?: string } | null } | null
+  if (!b?.down_polls || b.down_polls >= DOWN_ALERT_AFTER) return true
+  return !!b.backfilled?.some((r) => !r.ok) || typeof b.gate?.error === 'string'
 }
 
 /**
